@@ -544,6 +544,22 @@ enum ReceiptParser {
                 break
             }
         }
+        // FL-287 (gắn log chẩn đoán, KHÔNG đổi hành vi): ghi
+        // nguồn khoá vừa sinh để đối chiếu với dòng DEDUPE-CHECK
+        // ở màn Kiểm Lại. DiagLog chỉ tồn tại ở target app
+        // (Diagnostics.swift) — file dùng chung phải đi qua cầu
+        // #if GLKEEPER_APP như ReadPipeline.landingLog
+        // (L-2026-11-22-48); bench + harness là no-op.
+        #if GLKEEPER_APP
+        if let key = result.dedupeKey,
+           key.hasPrefix("SAMS-TC-") || key.hasPrefix("TC-") {
+            let digits = key.split(separator: "-").last
+                .map(String.init) ?? ""
+            DiagLog.log(.read, "DEDUPE-KEY src=TC digits=\(digits.count)")
+        } else {
+            DiagLog.log(.read, "DEDUPE-KEY src=NONE")
+        }
+        #endif
         result.warnings = validate(result)
         if finalTotals.status == "ambiguous" {
             result.warnings.append(

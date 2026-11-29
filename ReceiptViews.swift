@@ -2706,8 +2706,29 @@ struct ReviewView: View {
         return "cùng mã chống trùng của tiệm"
     }
 
+    /// FL-287 (gắn log chẩn đoán, KHÔNG đổi hành vi): dạng của
+    /// khoá hiệu lực cho dòng DEDUPE-CHECK — TC = khoá mạnh TC#,
+    /// GEN = khoá yếu GEN|tiệm|ngày|tổng, NONE = không có khoá.
+    private func dedupeFormText(_ key: String?) -> String {
+        guard let key else { return "NONE" }
+        if key.hasPrefix("GEN|") { return "GEN" }
+        if key.hasPrefix("SAMS-TC-") || key.hasPrefix("TC-") { return "TC" }
+        return "NONE"
+    }
+
     private func checkDuplicate() {
-        guard let key = currentDedupeKey() else { duplicateCount = 0; return }
+        guard let key = currentDedupeKey() else {
+            duplicateCount = 0
+            // FL-287: chỉ phục vụ dòng log — đếm tổng số tờ đã
+            // lưu bằng một fetch chỉ-đọc; quyết định của hàm
+            // không đổi (không khoá -> không trùng, không đụng
+            // cờ duplicateCheckFailed như bản gốc).
+            let storedCount = (try? modelContext.fetch(
+                FetchDescriptor<Receipt>()))?.count ?? 0
+            DiagLog.log(.read, "DEDUPE-CHECK key=nil form=NONE "
+                + "stored=\(storedCount) match=0 fetchFailed=false")
+            return
+        }
         // Lọc trong bộ nhớ thay cho #Predicate so sánh String? — loại bỏ điểm
         // rủi ro biên dịch với macro predicate trên cột optional (đã xử lý khi duyệt).
         // N2-FIX: bản cũ `(try? fetch) ?? []` biến lỗi đọc sổ
@@ -2718,9 +2739,17 @@ struct ReviewView: View {
             let all = try modelContext.fetch(FetchDescriptor<Receipt>())
             duplicateCount = all.filter { $0.dedupeKey == key }.count
             duplicateCheckFailed = false
+            // FL-287: dòng log kết án ở cuối hàm (chỉ ghi log).
+            DiagLog.log(.read, "DEDUPE-CHECK key=\(key) "
+                + "form=\(dedupeFormText(key)) stored=\(all.count) "
+                + "match=\(duplicateCount) fetchFailed=false")
         } catch {
             duplicateCount = 0
             duplicateCheckFailed = true
+            // FL-287: dòng log kết án ở cuối hàm (chỉ ghi log).
+            DiagLog.log(.read, "DEDUPE-CHECK key=\(key) "
+                + "form=\(dedupeFormText(key)) stored=0 "
+                + "match=0 fetchFailed=true")
         }
     }
 
