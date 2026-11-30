@@ -31,10 +31,12 @@ targets:
       # Chỉ target chính: bench không cần (không file bench nào
       # gọi các hàm này).
       - ReceiptLogic.swift
-      # P2-1: lớp gương thư mục Files (§2.2) — DTO Codable +
-      # engine đối chiếu manifest + bộ chọn thư mục cấp thấp.
-      # Chỉ target chính như ReceiptLogic: bench không có tầng
-      # model/UI nên không liên kết file này.
+      # P2-1/P2-2: lớp DTO Codable + manifest dùng CHUNG cho
+      # Drive sync/restore (định dạng file Drive). Engine
+      # gương thư mục Files đã GỠ 2026-11-29 theo lệnh anh —
+      # file này chỉ còn DTO/JSON. Chỉ target chính như
+      # ReceiptLogic: bench không có tầng model/UI nên không
+      # liên kết file này.
       - MirrorSync.swift
       # S1+S2 (gói camera tự dựng, SCAN-CARD-AUDIT mục 2.5):
       # camera quét tự dựng kiểu Lens + bản scan phẳng lưu kèm
@@ -111,6 +113,14 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.nje.sohoadon
         INFOPLIST_FILE: Info.plist
         TARGETED_DEVICE_FAMILY: "1"
+        # RESET-BUILD (2026-11-29): đóng dấu phiên bản THẬT
+        # cho target app — trước đó app luôn hiện "1.0 (1)"
+        # vì cặp này chỉ có ở settings base (0.1.0/2) và
+        # Info.plist sinh ra không mang theo. Từ nay mỗi
+        # vòng build TĂNG CURRENT_PROJECT_VERSION; cặp
+        # info.properties ở dưới phải khớp từng chữ.
+        MARKETING_VERSION: "1.1.0"
+        CURRENT_PROJECT_VERSION: "18"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # V4-4 (D-V4-3 + DESIGN-V4 §8.2): đường đọc v3
         # (parse/parseSams/parseGeneric + engine đối chiếu
@@ -130,6 +140,12 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: "GL-Keeper"
+        # RESET-BUILD (2026-11-29): XcodeGen ghi cặp này vào
+        # Info.plist sinh ra — đây là số máy THẬT SỰ hiện
+        # (màn Cài Đặt + dòng log mở app đều đọc từ bundle).
+        # Phải khớp cặp settings ở trên: 1.1.0 / 18.
+        CFBundleShortVersionString: "1.1.0"
+        CFBundleVersion: "18"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

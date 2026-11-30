@@ -17,10 +17,11 @@ struct CardsView: View {
     @State private var pendingKindChange: PendingKindChange? = nil
     /// N2-FIX: lưu thẻ thất bại — hiện alert, không nuốt lặng.
     @State private var saveFailed = false
-    /// P2-1: gương thư mục Files — trạng thái thật đọc từ
-    /// MirrorSettings (UserDefaults) mỗi lần vẽ; mirrorStateTick
-    /// là móc làm mới khi lượt gương nền báo đổi trạng thái.
-    @State private var mirrorStateTick = 0
+    /// RESET (2026-11-29): hai lớp xác nhận xoá trắng sổ +
+    /// báo lỗi xoá (không nuốt lặng như luật N2-FIX).
+    @State private var wipeConfirmStep1 = false
+    @State private var wipeConfirmStep2 = false
+    @State private var wipeFailed = false
     /// LOGKIT (L-2026-11-19-39): móc làm mới riêng cho mục
     /// Log chẩn đoán (kích thước log đổi sau khi xoá).
     @State private var logStateTick = 0
@@ -130,6 +131,7 @@ struct CardsView: View {
                         .foregroundStyle(.secondary)
                     LabeledContent("Nơi lưu ảnh gốc", value: "Trong app (Files → Sổ Hóa Đơn)")
                     LabeledContent("Đọc hoá đơn", value: "Ngay trên máy, không gửi ra ngoài")
+                    LabeledContent("Phiên bản", value: appVersionText)
                     // P2-0/B-7: LIỆT KÊ file ảnh chưa thuộc
                     // hoá đơn nào (mồ côi) — chỉ để anh biết,
                     // app KHÔNG tự xoá (file của bản nháp
@@ -205,54 +207,6 @@ struct CardsView: View {
                 // A1 (vòng 2): đường kéo về từ Drive (chỉ đọc Drive).
                 DriveRestoreSection()
 
-                // P2-1 (§2.2): gương thư mục Files — lớp sao
-                // lưu PHỤ. Kho trên máy vẫn là gốc; gương lỗi
-                // chỉ hiện ở mục này, không chặn việc lưu.
-                Section {
-                    Toggle(isOn: mirrorToggleBinding) {
-                        Label("Gương thư mục Files", systemImage: "folder.badge.gearshape")
-                    }
-                    LabeledContent("Thư mục gương",
-                                   value: MirrorSettings.folderDisplayName ?? "Chưa chọn")
-                    LabeledContent("Trạng thái", value: mirrorStatusText)
-                    // Gói 1 (điểm yếu 2.6): dấu vết của lần mở
-                    // bộ chọn thư mục gần nhất — chỉ hiện khi
-                    // đã từng mở ít nhất một lần.
-                    if MirrorSettings.lastPickerOutcome != nil {
-                        LabeledContent("Lần mở bộ chọn gần nhất",
-                                       value: mirrorLastPickerText)
-                    }
-                    LabeledContent("Lần gương gần nhất", value: mirrorLastRunText)
-                    if let summary = MirrorSettings.lastSummary {
-                        Text(summary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let error = MirrorSettings.lastError {
-                        Text(error)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                    Button {
-                        presentMirrorFolderPicker()
-                    } label: {
-                        Label(MirrorSettings.isConnected ? "Đổi thư mục gương…" : "Chọn thư mục gương…",
-                              systemImage: "folder.badge.plus")
-                    }
-                    if MirrorSettings.isEnabled && MirrorSettings.isConnected {
-                        Button {
-                            MirrorSync.requestSync(using: modelContext)
-                            DriveSync.requestSync(using: modelContext)
-                        } label: {
-                            Label("Gương ngay", systemImage: "arrow.triangle.2.circlepath")
-                        }
-                    }
-                } header: {
-                    Text("Gương Files (bản sao phụ)")
-                } footer: {
-                    Text("App sao mỗi hoá đơn (ảnh gốc + dữ kiện) sang thư mục anh chọn trong một thư mục con GL-Keeper — chọn thư mục nằm trong iCloud Drive là có thêm bản sao mây của Apple ở cấp file. Xoá hoá đơn trên máy thì bản gương được CHUYỂN vào thư mục _deleted trong thư mục gương, không biến mất. Gương chạy nền sau mỗi thay đổi và mỗi lần mở app.")
-                }
-
                 // PHA 2 (L-2026-11-21-47): cài đặt cơ chế hạ
                 // cánh bằng thuế — khu mặc định + bảng thuế.
                 Section {
@@ -310,7 +264,7 @@ struct CardsView: View {
                 } header: {
                     Text("Log chẩn đoán")
                 } footer: {
-                    Text("Log chỉ ghi sự kiện kỹ thuật trên máy (mở app, bộ chọn thư mục, lượt gương, lượt đồng bộ Drive) kèm giờ — không ghi nội dung hoá đơn, không ghi token. Khi xuất, đường dẫn thư mục nhà được thay bằng \"~\" trước khi rời máy; token Google nằm ở Keychain của máy và không bao giờ vào log.")
+                    Text("Log chỉ ghi sự kiện kỹ thuật trên máy (mở app, lượt đồng bộ Drive) kèm giờ — không ghi nội dung hoá đơn, không ghi token. Khi xuất, đường dẫn thư mục nhà được thay bằng \"~\" trước khi rời máy; token Google nằm ở Keychain của máy và không bao giờ vào log.")
                 }
                 // A6: hạn lưu giữ 7 năm — CHỈ XEM, không xoá gì.
                 Section {
@@ -324,17 +278,29 @@ struct CardsView: View {
                 } footer: {
                     Text("Hạn lưu giữ = 31/12 của năm thuế + 7. Danh sách chỉ để anh xem; app không bao giờ tự xoá hoá đơn hay ảnh gốc.")
                 }
+
+                // RESET (lệnh anh 2026-11-29): xoá trắng toàn
+                // bộ sổ NGAY TRONG APP — thay cho đường xoá
+                // app cài lại (dữ kiện vẫn quay lại sau hai lần
+                // anh làm sạch máy + Drive). Hai lớp xác nhận
+                // trước khi xoá thật.
+                Section {
+                    Button(role: .destructive) {
+                        wipeConfirmStep1 = true
+                    } label: {
+                        Label("Xoá trắng toàn bộ sổ", systemImage: "exclamationmark.triangle")
+                    }
+                } header: {
+                    Text("Nguy hiểm")
+                } footer: {
+                    Text("Xoá HẾT hoá đơn, ảnh gốc (cả bản kho an toàn), bản nháp đang chờ và đăng xuất Google Drive — ngay trên máy này, không cần gỡ app. Bản sao trên Google Drive KHÔNG bị xoá; muốn sạch cả Drive thì anh xoá thư mục GL-Keeper trên Drive. Không khôi phục được sau khi xoá.")
+                }
             }
             .navigationTitle("Thẻ & Cài Đặt")
             .onAppear {
-                mirrorStateTick += 1
                 taxLandingEnabled = TaxSettings.landingEnabled
                 taxDefaultAreaID = TaxSettings.defaultAreaID
                 taxPortions = TaxSettings.effectiveTable.portions
-            }
-            .onReceive(NotificationCenter.default.publisher(
-                for: MirrorSync.statusChangedNotification)) { _ in
-                mirrorStateTick += 1
             }
             .onReceive(NotificationCenter.default.publisher(
                 for: DriveSync.statusChangedNotification)) { _ in
@@ -353,6 +319,27 @@ struct CardsView: View {
                 Button("Đã hiểu", role: .cancel) {}
             } message: {
                 Text("Thay đổi thẻ CHƯA được lưu vào máy. Anh thử lại giúp — nếu vẫn không được, anh kiểm tra dung lượng trống của máy.")
+            }
+            .alert("Xoá trắng toàn bộ sổ?", isPresented: $wipeConfirmStep1) {
+                Button("Huỷ", role: .cancel) {}
+                Button("Tiếp tục", role: .destructive) {
+                    wipeConfirmStep2 = true
+                }
+            } message: {
+                Text("Mọi hoá đơn, ảnh gốc (cả bản kho an toàn), đuôi thẻ, bản nháp đang chờ trên máy này sẽ bị XOÁ HẾT, và app sẽ đăng xuất Google Drive. Bản sao trên Google Drive không bị xoá. Không khôi phục được.")
+            }
+            .alert("Xác nhận lần cuối — xoá thật?", isPresented: $wipeConfirmStep2) {
+                Button("Huỷ", role: .cancel) {}
+                Button("Xoá tất cả", role: .destructive) {
+                    performFactoryReset()
+                }
+            } message: {
+                Text("Anh chắc chắn muốn xoá trắng sổ ngay bây giờ? Sau bước này sổ trống hoàn toàn.")
+            }
+            .alert("Xoá trắng không thành công", isPresented: $wipeFailed) {
+                Button("Đã hiểu", role: .cancel) {}
+            } message: {
+                Text("Việc xoá DỪNG GIỮA CHỪNG nên sổ có thể còn một phần dữ liệu. Anh đừng quét thêm hoá đơn mới; xuất log chẩn đoán gửi đội kỹ thuật giúp.")
             }
             .confirmationDialog(
                 "Đổi loại thẻ •• \(pendingKindChange?.last4 ?? "")?",
@@ -539,72 +526,13 @@ struct CardsView: View {
             }
         }
         if saveContextOrFalse(modelContext) {
-            // P2-1: xếp lại có thể đã đổi nhiều tờ — kích một
-            // lượt gương bắt kịp (lớp phụ, chạy nền).
-            MirrorSync.requestSync(using: modelContext)
+            // Xếp lại có thể đã đổi nhiều tờ — kích một lượt
+            // đồng bộ Drive bắt kịp (lớp phụ, chạy nền).
             DriveSync.requestSync(using: modelContext)
         } else {
             modelContext.rollback()
             saveFailed = true
         }
-    }
-
-    // MARK: P2-1 — trạng thái gương (đọc MirrorSettings)
-
-    /// Trạng thái nói thật theo cài đặt + lỗi lượt gần nhất;
-    /// đọc mirrorStateTick để SwiftUI vẽ lại khi lượt gương
-    /// nền phát thông báo đổi trạng thái.
-    private var mirrorStatusText: String {
-        _ = mirrorStateTick
-        if !MirrorSettings.isConnected {
-            return "Chưa nối — chưa chọn thư mục"
-        }
-        if MirrorSettings.lastError != nil {
-            return "Đã nối · lượt gần nhất có lỗi (xem dưới)"
-        }
-        return MirrorSettings.isEnabled ? "Đã nối · đang bật" : "Đã nối · đang tắt"
-    }
-
-    private var mirrorLastRunText: String {
-        _ = mirrorStateTick
-        guard let date = MirrorSettings.lastRunAt else {
-            return "Chưa gương lần nào"
-        }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "vi_VN")
-        formatter.dateFormat = "HH:mm dd/MM/yyyy"
-        return formatter.string(from: date)
-    }
-
-    /// Dòng "Lần mở bộ chọn gần nhất" (Gói 1 — điểm yếu
-    /// 2.6): kết quả lần mở bộ chọn thư mục vừa rồi kèm giờ,
-    /// đọc từ bản ghi bền của MirrorSettings. Ba kết quả
-    /// phân biệt rõ: chọn được thư mục (kèm tên) / anh tự
-    /// huỷ / bộ chọn không có phản hồi. Chưa từng mở thì
-    /// CardsView không hiện dòng này (điều kiện ở chỗ gọi).
-    private var mirrorLastPickerText: String {
-        _ = mirrorStateTick
-        guard let outcome = MirrorSettings.lastPickerOutcome,
-              let date = MirrorSettings.lastPickerAt else {
-            return "Chưa có"
-        }
-        let result: String
-        switch outcome {
-        case .picked:
-            if let name = MirrorSettings.lastPickerFolderName {
-                result = "Đã chọn thư mục “\(name)”"
-            } else {
-                result = "Đã chọn thư mục"
-            }
-        case .cancelled:
-            result = "Đã huỷ"
-        case .noResponse:
-            result = "Không có phản hồi"
-        }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "vi_VN")
-        formatter.dateFormat = "HH:mm dd/MM/yyyy"
-        return "\(result) — \(formatter.string(from: date))"
     }
 
     // MARK: P2-2 — trạng thái Drive (đọc DriveSettings)
@@ -665,23 +593,6 @@ struct CardsView: View {
         return formatter.string(from: date)
     }
 
-    /// Mở bộ chọn thư mục gương bằng đường trình UIKit thuần
-    /// (L-2026-11-19-36: KHÔNG qua .sheet SwiftUI — bản 146
-    /// thao tác chọn bị nuốt, delegate không chạy). Chọn xong:
-    /// nhận thư mục, dậy lại giao diện, gương ngay một lượt.
-    private func presentMirrorFolderPicker() {
-        MirrorFolderPickerPresenter.present(
-            onPick: { url in
-                MirrorSettings.adoptFolder(url)
-                mirrorStateTick += 1
-                MirrorSync.requestSync(using: modelContext)
-                DriveSync.requestSync(using: modelContext)
-            },
-            onCancel: {
-                mirrorStateTick += 1
-            })
-    }
-
     /// Kích thước file log chẩn đoán hiện tại; đọc
     /// logStateTick để vẽ lại sau khi xoá log.
     private var logSizeText: String {
@@ -689,26 +600,111 @@ struct CardsView: View {
         return DiagLog.currentSizeText
     }
 
-    /// Bật gương mà chưa có thư mục thì bật = mở bộ chọn thư
-    /// mục trước (chọn xong MirrorSettings tự bật); đã có thư
-    /// mục thì bật và gương ngay một lượt.
-    private var mirrorToggleBinding: Binding<Bool> {
-        Binding(
-            get: { MirrorSettings.isEnabled },
-            set: { newValue in
-                if newValue {
-                    if MirrorSettings.isConnected {
-                        MirrorSettings.isEnabled = true
-                        MirrorSync.requestSync(using: modelContext)
-                        DriveSync.requestSync(using: modelContext)
-                    } else {
-                        presentMirrorFolderPicker()
-                    }
-                } else {
-                    MirrorSettings.isEnabled = false
-                }
-                mirrorStateTick += 1
-            })
+    /// Dòng "Phiên bản" ở Cài Đặt — đọc từ bundle lúc chạy
+    /// (không ghi cứng chữ): bản nào hiện đúng bản đó, hết
+    /// cảnh mọi bản đều "1.0 (1)" như trước 2026-11-29.
+    private var appVersionText: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "\(version) (\(build))"
+    }
+
+    // MARK: RESET — xoá trắng toàn bộ sổ (lệnh anh 2026-11-29)
+
+    /// Xoá trắng TOÀN BỘ sổ ngay trong app, theo đúng kỷ
+    /// luật xoá của app (luật C9-FIX: bản ghi đi trước, file
+    /// đi sau; xoá file theo mẫu ImageIntegrity.delete-
+    /// ReceiptEvidence: file chính + bản kho an toàn +
+    /// .ocrdiag + -flat). Phạm vi:
+    /// - MỌI bản ghi SwiftData (Receipt kéo theo LineItem +
+    ///   TaxLine bằng cascade; CardTail xoá riêng);
+    /// - MỌI file trong thư mục ảnh gốc + kho an toàn (quét
+    ///   cả file mồ côi không còn hoá đơn tham chiếu);
+    /// - bản nháp đang chờ (PendingDraftStore/PendingBlock-
+    ///   Store) + hàng chờ nạp (Documents/PendingImports,
+    ///   Documents/Inbox);
+    /// - token Drive ở Keychain (qua DriveAuth.signOut —
+    ///   đường đăng xuất chuẩn của app);
+    /// - trạng thái kiểm kê + tàn dư cài đặt gương Files
+    ///   (khoá glkeeper.mirror.* — tính năng đã gỡ).
+    /// Lỗi đọc/ghi sổ -> DỪNG NGAY và báo thật (wipeFailed),
+    /// không xoá nửa vời trong im lặng. Xong xuôi ghi một
+    /// dòng DiagLog kèm số đếm trước xoá.
+    private func performFactoryReset() {
+        let context = modelContext
+        let receipts: [Receipt]
+        let cards: [CardTail]
+        do {
+            receipts = try context.fetch(FetchDescriptor<Receipt>())
+            cards = try context.fetch(FetchDescriptor<CardTail>())
+        } catch {
+            DiagLog.log(.app, "XOÁ TRẮNG SỔ: đọc sổ THẤT BẠI — chưa xoá gì (\(error.localizedDescription))")
+            wipeFailed = true
+            return
+        }
+        let receiptCount = receipts.count
+        // 1) Bản ghi đi trước (C9-FIX). LineItem + TaxLine
+        //    cascade theo Receipt; CardTail xoá riêng.
+        for receipt in receipts { context.delete(receipt) }
+        for card in cards { context.delete(card) }
+        guard saveContextOrFalse(context) else {
+            context.rollback()
+            DiagLog.log(.app, "XOÁ TRẮNG SỔ: lưu sau xoá bản ghi THẤT BẠI — đã hoàn tác, chưa xoá file")
+            wipeFailed = true
+            return
+        }
+        // 2) File bằng chứng: quét TOÀN BỘ hai thư mục (kể
+        //    cả file mồ côi), xoá theo mẫu deleteReceipt-
+        //    Evidence cho từng tên.
+        let fileManager = FileManager.default
+        let mainNames = (try? fileManager.contentsOfDirectory(
+            atPath: ImageStore.directory.path)) ?? []
+        var fileCount = 0
+        for name in mainNames {
+            ImageStore.delete(fileName: name)
+            OriginalVault.removeCopy(fileName: name)
+            ImageStore.delete(fileName: DiagnosticsStore.fileName(
+                forImageFileName: name))
+            FlatScan.deleteFlat(forOriginal: name)
+            fileCount += 1
+        }
+        // Bản kho an toàn của file mà kho chính đã mất từ
+        // trước (không còn tên ở vòng trên) — quét riêng.
+        let vaultNames = (try? fileManager.contentsOfDirectory(
+            atPath: OriginalVault.directory.path)) ?? []
+        for name in vaultNames {
+            OriginalVault.removeCopy(fileName: name)
+            fileCount += 1
+        }
+        // 3) Nháp + hàng chờ nạp.
+        PendingDraftStore.clear()
+        PendingBlockStore.clear()
+        let documents = fileManager.urls(
+            for: .documentDirectory, in: .userDomainMask)[0]
+        for sub in ["PendingImports", "Inbox"] {
+            let dir = documents.appendingPathComponent(
+                sub, isDirectory: true)
+            let staged = (try? fileManager.contentsOfDirectory(
+                atPath: dir.path)) ?? []
+            for name in staged {
+                try? fileManager.removeItem(
+                    at: dir.appendingPathComponent(name))
+            }
+        }
+        // 4) Đăng xuất Drive (xoá token Keychain + trạng
+        //    thái phiên) + dọn trạng thái kiểm kê và tàn dư
+        //    gương Files.
+        DriveAuth.signOut()
+        IntegritySettings.reset()
+        let defaults = UserDefaults.standard
+        for key in defaults.dictionaryRepresentation().keys
+        where key.hasPrefix("glkeeper.mirror.") {
+            defaults.removeObject(forKey: key)
+        }
+        DiagLog.log(.app, "XOÁ TRẮNG SỔ: xong — đã xoá \(receiptCount) hoá đơn, \(cards.count) đuôi thẻ, \(fileCount) file bằng chứng (kho chính + kho an toàn); đã đăng xuất Drive")
+        integrityStateTick += 1
+        driveStateTick += 1
     }
 }
 

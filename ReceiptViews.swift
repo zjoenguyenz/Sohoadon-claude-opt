@@ -1230,10 +1230,9 @@ struct ReceiptDetailView: View {
                         extraNames: extraNames,
                         receiptID: deletedID,
                         stillReferenced: stillReferenced)
-                    // P2-1: kích lượt gương — tờ vừa xoá khỏi
+                    // Kích lượt đồng bộ Drive — tờ vừa xoá khỏi
                     // kho sẽ được đối chiếu manifest và chuyển
-                    // bản gương vào _deleted/ (không xoá cứng).
-                    MirrorSync.requestSync(using: modelContext)
+                    // bản Drive vào _deleted/ (không xoá cứng).
                     DriveSync.requestSync(using: modelContext)
                     dismiss()
                 } else {
@@ -1304,8 +1303,7 @@ struct ReceiptDetailView: View {
         // trông như đã gắn thành công.
         if saveContextOrFalse(modelContext) {
             reattachError = nil
-            // P2-1: bằng chứng vừa đổi — kích lượt gương.
-            MirrorSync.requestSync(using: modelContext)
+            // P2-1: bằng chứng vừa đổi — kích lượt đồng bộ Drive.
             DriveSync.requestSync(using: modelContext)
         } else {
             reattachError = "Ảnh đã lưu vào máy nhưng ghi nhận vào hoá đơn không thành công — anh thử gắn lại giúp."
@@ -1390,8 +1388,7 @@ struct ReceiptDetailView: View {
         // việc ghi nhận bản quét mới đã LƯU được thật.
         if saveContextOrFalse(modelContext) {
             rescanError = nil
-            // P2-1: bằng chứng vừa đổi — kích lượt gương.
-            MirrorSync.requestSync(using: modelContext)
+            // P2-1: bằng chứng vừa đổi — kích lượt đồng bộ Drive.
             DriveSync.requestSync(using: modelContext)
             // S2: bộ bằng chứng vừa đổi — sinh bản scan phẳng
             // cho các trang quét mới ở nền (chỉ để hiển thị;
@@ -1490,8 +1487,7 @@ struct ReceiptDetailView: View {
         receipt.reviewedAt = Date()
         if saveContextOrFalse(modelContext) {
             saveError = nil
-            // P2-1: trạng thái duyệt vừa đổi — kích lượt gương.
-            MirrorSync.requestSync(using: modelContext)
+            // P2-1: trạng thái duyệt vừa đổi — kích lượt đồng bộ Drive.
             DriveSync.requestSync(using: modelContext)
         } else {
             receipt.status = oldStatus
@@ -1710,8 +1706,7 @@ struct ReceiptDetailView: View {
         // khi hạ cánh đã LƯU được; bản cũ nuốt lỗi mà vẫn báo
         // thành công trong khi số trên máy vẫn là số cũ.
         if saveContextOrFalse(modelContext) {
-            // P2-1: số liệu vừa đọc lại — kích lượt gương.
-            MirrorSync.requestSync(using: modelContext)
+            // P2-1: số liệu vừa đọc lại — kích lượt đồng bộ Drive.
             DriveSync.requestSync(using: modelContext)
             // Vẽ lại theo số mới: đồng bộ 3 state của khối Phân loại về đúng
             // giá trị vừa hạ cánh (kể cả khi gợi ý vừa đổi loại/mục).
@@ -1787,8 +1782,7 @@ struct ReceiptDetailView: View {
         if saveContextOrFalse(modelContext) {
             savedNote = true
             saveError = nil
-            // P2-1: thay đổi vừa lưu — kích lượt gương.
-            MirrorSync.requestSync(using: modelContext)
+            // P2-1: thay đổi vừa lưu — kích lượt đồng bộ Drive.
             DriveSync.requestSync(using: modelContext)
         } else {
             savedNote = false
@@ -3015,10 +3009,9 @@ struct ReviewView: View {
                 category: receipt.category,
                 taxCategoryRaw: learnedCategory?.rawValue))
         onDone()
-        // P2-1: gương thư mục Files chạy nền sau mỗi lần lưu
-        // hoá đơn mới thành công (lớp phụ — không chặn luồng
-        // lưu, không ném lỗi về màn Kiểm Lại).
-        MirrorSync.requestSync(using: modelContext)
+        // Đồng bộ Drive chạy nền sau mỗi lần lưu hoá đơn
+        // mới thành công (lớp phụ — không chặn luồng lưu,
+        // không ném lỗi về màn Kiểm Lại).
         DriveSync.requestSync(using: modelContext)
     }
 }

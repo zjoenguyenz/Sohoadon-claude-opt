@@ -283,6 +283,22 @@ enum IntegritySettings {
             forKey: knownPresentKey) ?? [])
     }
 
+    /// Xoá MỌI trạng thái kiểm kê đã lưu (RESET xoá trắng
+    /// sổ 2026-11-29 gọi): sau xoá trắng, dòng "Ảnh gốc" ở
+    /// Cài Đặt phải về "Chưa kiểm kê" thay vì giữ số thiếu
+    /// của sổ cũ; lượt kiểm mở app kế tiếp đếm lại từ đầu
+    /// trên sổ trống.
+    static func reset() {
+        let defaults = UserDefaults.standard
+        for key in [lastCheckAtKey, referencedCountKey,
+                    presentCountKey, restoredCountKey,
+                    backfilledCountKey, missingCountKey,
+                    newlyLostCountKey, knownPresentKey] {
+            defaults.removeObject(forKey: key)
+        }
+        postStatusChanged()
+    }
+
     /// Ghi kết quả một lượt kiểm + thay tập đã-biết-còn
     /// bằng trạng thái sau lượt này, rồi phát thông báo.
     static func recordAudit(summary: IntegritySummary,
