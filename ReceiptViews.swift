@@ -350,11 +350,17 @@ struct ReceiptListView: View {
             if onlyNeedsReview && receipt.status != .needsReview { return false }
             if let kindFilter, receipt.classification != kindFilter { return false }
             if !searchText.isEmpty {
-                let needle = searchText.lowercased()
-                let inVendor = receipt.vendor.lowercased().contains(needle)
-                let inCategory = receipt.category.lowercased().contains(needle)
-                let inItems = receipt.items.contains { $0.name.lowercased().contains(needle) }
-                let inText = receipt.ocrRawText.lowercased().contains(needle)
+                // SEARCH-FOLD (2026-12-04): tìm không phân biệt hoa/
+                // thường VÀ không phân biệt dấu — gõ "hoa don" ra
+                // "hoá đơn", "sams" ra "SAM'S" (bản cũ chỉ hạ chữ
+                // thường nên gõ thiếu dấu là không ra gì).
+                let needle = searchText.trimmingCharacters(in: .whitespaces)
+                let opts: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+                func has(_ hay: String) -> Bool { hay.range(of: needle, options: opts) != nil }
+                let inVendor = has(receipt.vendor)
+                let inCategory = has(receipt.category)
+                let inItems = receipt.items.contains { has($0.name) }
+                let inText = has(receipt.ocrRawText)
                 if !(inVendor || inCategory || inItems || inText) { return false }
             }
             return true

@@ -457,7 +457,22 @@ func suggestClassification(cardLast4: String?, cardBrand: String?, tails: [CardT
 
 /// "216.80" -> 21680 ; không đọc được -> nil
 func dollarsTextToCents(_ text: String) -> Int? {
-    let cleaned = text
+    // COMMA-DEC (2026-12-04): bàn phím số của máy đặt vùng Việt
+    // Nam gõ DẤU PHẨY thập phân ("216,80"). Bản cũ xoá mọi dấu
+    // phẩy -> "21680" = $21,680.00 (sai gấp 100 lần, im lặng).
+    // Nay: chuỗi có phẩy mà KHÔNG có chấm, và sau dấu phẩy CUỐI
+    // chỉ có 1–2 chữ số -> phẩy đó là dấu thập phân. Mọi trường
+    // hợp khác (vd "1,216.80", "1,216") phẩy vẫn là dấu ngăn
+    // nghìn như cũ — hành vi với chuỗi có dấu chấm không đổi.
+    var commaFixed = text.trimmingCharacters(in: .whitespaces)
+    if commaFixed.contains(","), !commaFixed.contains("."),
+       let lastComma = commaFixed.lastIndex(of: ",") {
+        let after = commaFixed[commaFixed.index(after: lastComma)...]
+        if (1...2).contains(after.count), after.allSatisfy({ $0.isNumber }) {
+            commaFixed.replaceSubrange(lastComma...lastComma, with: ".")
+        }
+    }
+    let cleaned = commaFixed
         .replacingOccurrences(of: "$", with: "")
         .replacingOccurrences(of: ",", with: "")
         .trimmingCharacters(in: .whitespaces)
