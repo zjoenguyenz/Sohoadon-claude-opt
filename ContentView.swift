@@ -1,6 +1,28 @@
 import SwiftUI
 import SwiftData
 import LocalAuthentication
+import Observation
+
+// MARK: - v0.2: điều hướng chung giữa các tab
+// Trang Chủ có hàng nút "Quét / Ảnh / File" — bấm là nhảy sang tab CHỤP
+// và mở đúng công cụ, không phải bấm 2 lần.
+
+enum ScanAction: Equatable {
+    case camera
+    case photos
+    case files
+}
+
+@Observable
+final class AppRouter {
+    var selectedTab = 0
+    var pendingScanAction: ScanAction? = nil
+
+    func startScan(_ action: ScanAction) {
+        pendingScanAction = action
+        selectedTab = 2
+    }
+}
 
 /// Gốc của app: cổng khoá Face ID (nếu bật) + khung 5 tab.
 /// Khoá Face ID PHẢI fail-open: máy không có sinh trắc/mật mã, hoặc lỗi lạ
@@ -17,6 +39,12 @@ struct ContentView: View {
     /// Files; app đang khoá Face ID thì URL chờ ở đây, mở khoá xong mới
     /// truyền xuống (không đọc file khi chưa qua cổng khoá).
     @State private var pendingImportURLs: [URL] = []
+    /// v0.2: thời gian ân hạn trước khi khoá lại (giây). 0 = khoá ngay khi
+    /// rời app (hành vi cũ). Ra ngoài trả lời tin nhắn 20 giây rồi quay lại
+    /// không phải quét Face ID lại nếu anh chọn 1 hoặc 5 phút.
+    @AppStorage("lockGraceSeconds") private var lockGraceSeconds = 0
+    @State private var backgroundedAt: Date? = nil
+    @Environment(\.modelContext) private var modelContext
 
     var body: some View {
         Group {
@@ -26,16 +54,36 @@ struct ContentView: View {
                 lockScreen
             }
         }
+        // v0.2: che nội dung khi app không ở tiền cảnh (màn chuyển app của
+        // iOS chụp lại màn hình — hoá đơn/số tiền không lộ ở đó).
+        .overlay {
+            if lockEnabled && scenePhase != .active {
+                ZStack {
+                    Rectangle().fill(.ultraThinMaterial)
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 40))
+                        .foregroundStyle(.secondary)
+                }
+                .ignoresSafeArea()
+            }
+        }
         .onOpenURL { url in
             pendingImportURLs.append(url)
         }
         .onAppear { authenticateIfNeeded() }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background && lockEnabled {
-                unlocked = false
+            if newPhase == .background {
+                backgroundedAt = Date()
+                // v0.2: sao lưu tự động (tối đa 1 lần/20 giờ) lúc rời app.
+                BackupManager.autoBackupIfNeeded(context: modelContext)
             }
-            if newPhase == .active && lockEnabled && !unlocked {
-                authenticateIfNeeded()
+            if newPhase == .active && lockEnabled {
+                if unlocked, let since = backgroundedAt,
+                   Date().timeIntervalSince(since) >= Double(lockGraceSeconds) {
+                    unlocked = false
+                }
+                backgroundedAt = nil
+                if !unlocked { authenticateIfNeeded() }
             }
         }
     }
@@ -93,36 +141,42 @@ struct TabShellView: View {
     /// WP3 bước 2: hàng chờ file mở-từ-ngoài, truyền thẳng xuống ScanView.
     @Binding var pendingImportURLs: [URL]
     @Environment(\.modelContext) private var modelContext
-    @State private var selectedTab = 0
+    @State private var router = AppRouter()
     @State private var seeded = false
 
     var body: some View {
-        TabView(selection: $selectedTab) {
-            HomeView()
-                .tabItem { Label("Trang Chủ", systemImage: "house.fill") }
-                .tag(0)
-
-            ReceiptListView()
-                .tabItem { Label("Hoá Đơn", systemImage: "doc.text.fill") }
-                .tag(1)
-
-            ScanView(externalImportURLs: $pendingImportURLs)
-                .tabItem { Label("CHỤP", systemImage: "camera.fill") }
-                .tag(2)
-
-            ReportsView()
-                .tabItem { Label("Báo Cáo Thuế", systemImage: "chart.pie.fill") }
-                .tag(3)
-
-            CardsView()
-                .tabItem { Label("Thẻ & Cài Đặt", systemImage: "creditcard.fill") }
-                .tag(4)
+        // v0.2 (iOS 26+): API Tab mới + thanh tab Liquid Glass tự thu gọn
+        // khi cuộn xuống danh sách dài, mở lại khi cuộn lên.
+        TabView(selection: $router.selectedTab) {
+            Tab("Trang Chủ", systemImage: "house.fill", value: 0) {
+                HomeView()
+            }
+            Tab("Hoá Đơn", systemImage: "doc.text.fill", value: 1) {
+                ReceiptListView()
+            }
+            Tab("CHỤP", systemImage: "camera.fill", value: 2) {
+                ScanView(externalImportURLs: $pendingImportURLs)
+            }
+            Tab("Báo Cáo", systemImage: "chart.pie.fill", value: 3) {
+                ReportsView()
+            }
+            Tab("Cài Đặt", systemImage: "gearshape.fill", value: 4) {
+                CardsView()
+            }
         }
-        .task { seedStarterCardIfNeeded() }
+        .tabBarMinimizeBehavior(.onScrollDown)
+        .environment(router)
+        .task {
+            seedStarterCardIfNeeded()
+            // v0.2: cấp stableID / hạn giữ cho bản ghi cũ, rồi sao lưu tự
+            // động nếu đã quá 20 giờ từ lần trước.
+            StorageMaintenance.backfill(context: modelContext)
+            BackupManager.autoBackupIfNeeded(context: modelContext)
+        }
         // WP3 bước 2: có file mở-từ-ngoài đang chờ -> nhảy thẳng sang
         // tab CHỤP để ScanView hút vào hàng chờ và mở màn Kiểm Lại.
         .onChange(of: pendingImportURLs) { _, urls in
-            if !urls.isEmpty { selectedTab = 2 }
+            if !urls.isEmpty { router.selectedTab = 2 }
         }
     }
 

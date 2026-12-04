@@ -75,6 +75,25 @@ enum Categories {
         case .unknown:  return business + personal
         }
     }
+    /// v0.2: icon SF Symbols cho từng mục — nhìn là nhận ra, không phải đọc.
+    static func icon(for category: String) -> String {
+        switch category {
+        case "Vật Tư (Supplies)": return "shippingbox.fill"
+        case "Hàng Hoá/Giá Vốn (Inventory/COGS)": return "cart.fill"
+        case "Thiết Bị (Equipment)": return "wrench.and.screwdriver.fill"
+        case "Ăn Uống (Meals)": return "fork.knife"
+        case "Đi Lại (Travel)": return "airplane"
+        case "Xe & Xăng (Vehicle/Fuel)": return "fuelpump.fill"
+        case "Văn Phòng (Office)": return "paperclip"
+        case "Phần Mềm (Software)": return "laptopcomputer"
+        case "Điện Nước/Internet (Utilities)": return "bolt.fill"
+        case "Đi Chợ": return "basket.fill"
+        case "Nhà Cửa": return "house.fill"
+        case "Y Tế": return "cross.case.fill"
+        default: return "tag.fill"
+        }
+    }
+
     static func defaultValue(for kind: Classification) -> String {
         switch kind {
         case .business: return "Khác (Other)"

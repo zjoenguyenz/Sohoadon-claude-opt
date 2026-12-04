@@ -57,6 +57,13 @@ struct ScanView: View {
     /// WP3: hàng chờ nạp NHIỀU file một lúc (Master Plan WP3) — xử lý lần
     /// lượt từng file, mỗi file một màn Review; đóng Review thì nạp tiếp.
     @State private var importQueue: [URL] = []
+    /// v0.2 — quét NHIỀU trang một lần: trang chờ anh chọn cách xử lý
+    /// (1 hoá đơn dài / mỗi trang 1 tờ) + hàng chờ các tờ đã lưu ảnh gốc
+    /// nhưng chưa đọc (chế độ "mỗi trang 1 tờ" — Chụp Một Đống).
+    @State private var pendingPages: [UIImage] = []
+    @State private var showPageModeDialog = false
+    @State private var scanQueue: [String] = []
+    @Environment(AppRouter.self) private var router
 
     private var cameraSupported: Bool {
         VNDocumentCameraViewController.isSupported
@@ -64,86 +71,95 @@ struct ScanView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 24) {
-                Spacer()
-                Image(systemName: "doc.viewfinder")
-                    .font(.system(size: 56))
-                    .foregroundStyle(.secondary)
-                Text("Chụp hoá đơn giấy, app tự đọc: tiệm, ngày, từng món, tổng tiền và đuôi thẻ — rồi gợi ý Cá nhân / Business theo thẻ đã đăng ký.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal)
+            // v0.2: bố cục lại theo kiểu app quét hoá đơn — nút QUÉT lớn
+            // là hành động chính, 2 đường nạp phụ nằm dưới, mẹo chụp rõ
+            // ở cuối; cuộn được trên máy màn nhỏ / chữ cỡ lớn.
+            ScrollView {
+                VStack(spacing: 16) {
+                    if isProcessing {
+                        VStack(spacing: 12) {
+                            ProgressView()
+                                .controlSize(.large)
+                            Text(statusText ?? "Đang đọc hoá đơn…")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 220)
+                        .glassEffect(.regular, in: .rect(cornerRadius: 24))
+                    } else {
+                        Button {
+                            errorText = nil
+                            showCamera = true
+                        } label: {
+                            VStack(spacing: 12) {
+                                Image(systemName: "doc.viewfinder.fill")
+                                    .font(.system(size: 52))
+                                Text("Quét hoá đơn")
+                                    .font(.title3.bold())
+                                Text("Chụp liền nhiều tờ được — app hỏi tách từng tờ hay ghép 1 tờ dài.")
+                                    .font(.caption)
+                                    .multilineTextAlignment(.center)
+                                    .opacity(0.9)
+                            }
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 200)
+                            .padding(.horizontal)
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.tint(Color.accentColor).interactive(), in: .rect(cornerRadius: 24))
+                        .disabled(!cameraSupported)
+                        .opacity(cameraSupported ? 1 : 0.5)
 
-                if isProcessing {
-                    ProgressView()
-                    Text(statusText ?? "Đang đọc hoá đơn…")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Button {
-                        errorText = nil
-                        showCamera = true
-                    } label: {
-                        Label("Quét hoá đơn", systemImage: "camera.fill")
-                            .frame(maxWidth: .infinity)
+                        HStack(spacing: 12) {
+                            secondaryAction("Chọn ảnh", "photo.on.rectangle.angled") {
+                                errorText = nil
+                                showPhotoPicker = true
+                            }
+                            secondaryAction("Nạp file PDF / ảnh", "folder.fill") {
+                                errorText = nil
+                                showFileImporter = true
+                            }
+                        }
+
+                        if !cameraSupported {
+                            Text("Máy này không hỗ trợ quét tài liệu (thường là máy ảo) — anh dùng nút Chọn ảnh.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(!cameraSupported)
-                    .padding(.horizontal)
 
-                    Button {
-                        errorText = nil
-                        showPhotoPicker = true
-                    } label: {
-                        Label("Chọn ảnh có sẵn", systemImage: "photo.on.rectangle.angled")
-                            .frame(maxWidth: .infinity)
+                    if let errorText {
+                        Label(errorText, systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                            .background(Color.red.opacity(0.1), in: .rect(cornerRadius: 14))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                    .padding(.horizontal)
-
-                    Button {
-                        errorText = nil
-                        showFileImporter = true
-                    } label: {
-                        Label("Nạp file (PDF / ảnh tải về)", systemImage: "folder")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                    .padding(.horizontal)
-
-                    if !cameraSupported {
-                        Text("Máy này không hỗ trợ quét tài liệu (thường là máy ảo) — anh dùng nút Chọn ảnh có sẵn.")
-                            .font(.footnote)
+                    if let statusText, !isProcessing {
+                        Text(statusText)
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                            .padding(.horizontal)
                     }
-                }
 
-                if let errorText {
-                    Text(errorText)
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Mẹo để app đọc đúng")
+                            .font(.subheadline.bold())
+                        tip("lightbulb.fill", "Đủ sáng, không bóng đổ lên chữ.")
+                        tip("rectangle.portrait", "Đặt hoá đơn trên nền tối, thẳng, phẳng.")
+                        tip("arrow.up.and.down", "Hoá đơn dài: chụp nhiều trang rồi chọn \"1 hoá đơn dài\".")
+                        tip("lock.shield.fill", "Đọc ngay trên máy — ảnh không rời khỏi iPhone.")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                    .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 18))
                 }
-                if let statusText, !isProcessing {
-                    Text(statusText)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal)
-                }
-                Spacer()
-                Text("Đọc ngay trên máy — ảnh hoá đơn không rời khỏi iPhone.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .padding(.bottom, 8)
+                .padding()
             }
+            .background(Color(.systemGroupedBackground))
             .navigationTitle("Chụp Hoá Đơn")
             .fullScreenCover(isPresented: $showCamera) {
                 DocumentCameraView(
@@ -153,8 +169,19 @@ struct ScanView: View {
                             errorText = "Chưa chụp được trang nào — anh thử lại giúp."
                             return
                         }
-                        // Build 1: xử lý trang đầu (hoá đơn dài nhiều trang -> bản sau).
-                        process(image: scan.imageOfPage(at: 0), source: .camera)
+                        if scan.pageCount == 1 {
+                            process(image: scan.imageOfPage(at: 0), source: .camera)
+                        } else {
+                            // v0.2: nhiều trang -> hỏi anh đây là 1 tờ dài
+                            // hay nhiều tờ riêng (trước đây chỉ đọc trang 1,
+                            // các trang sau bị bỏ mất).
+                            pendingPages = (0..<scan.pageCount).map { scan.imageOfPage(at: $0) }
+                            // Đợi màn camera đóng hẳn rồi mới hiện hộp hỏi
+                            // (hiện chồng lúc đang đóng có thể bị bỏ qua).
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                                showPageModeDialog = true
+                            }
+                        }
                     },
                     onCancel: { showCamera = false },
                     onError: { error in
@@ -193,7 +220,27 @@ struct ScanView: View {
                 }
             }
             .sheet(item: $draft, onDismiss: { processNextImportedFile() }) { d in
-                ReviewView(draft: d) { draft = nil }
+                ReviewView(draft: d, remainingInQueue: scanQueue.count + importQueue.count) { draft = nil }
+                    // v0.2: chặn vuốt xuống lỡ tay làm mất tờ đang kiểm —
+                    // muốn bỏ thì bấm "Huỷ, không lưu" (có hỏi lại).
+                    .interactiveDismissDisabled()
+            }
+            .confirmationDialog("Đã quét \(pendingPages.count) trang", isPresented: $showPageModeDialog, titleVisibility: .visible) {
+                Button("1 hoá đơn dài (\(pendingPages.count) trang)") {
+                    let pages = pendingPages
+                    pendingPages = []
+                    processLongReceipt(pages: pages)
+                }
+                Button("\(pendingPages.count) hoá đơn riêng (mỗi trang 1 tờ)") {
+                    let pages = pendingPages
+                    pendingPages = []
+                    queueSeparatePages(pages)
+                }
+                Button("Huỷ, bỏ các trang vừa quét", role: .cancel) {
+                    pendingPages = []
+                }
+            } message: {
+                Text("Hoá đơn dài chụp thành nhiều trang thì chọn dòng đầu. Chụp liền nhiều tờ hoá đơn khác nhau thì chọn dòng thứ hai — app đọc lần lượt từng tờ.")
             }
             // WP3 bước 2: file tới qua onOpenURL trong lúc màn Chụp đã
             // hiện -> hút ngay vào hàng chờ chung.
@@ -205,7 +252,49 @@ struct ScanView: View {
             .onAppear {
                 consumeExternalImports()
                 sweepInbox()
+                handleRouterAction()
             }
+            // v0.2: nút Quét / Ảnh / File ở Trang Chủ.
+            .onChange(of: router.pendingScanAction) { _, _ in handleRouterAction() }
+        }
+    }
+
+    private func handleRouterAction() {
+        guard let action = router.pendingScanAction else { return }
+        router.pendingScanAction = nil
+        guard !isProcessing, draft == nil else { return }
+        errorText = nil
+        switch action {
+        case .camera:
+            if cameraSupported { showCamera = true } else { showPhotoPicker = true }
+        case .photos:
+            showPhotoPicker = true
+        case .files:
+            showFileImporter = true
+        }
+    }
+
+    private func secondaryAction(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.title2)
+                Text(title)
+                    .font(.callout.weight(.semibold))
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity, minHeight: 96)
+            .foregroundStyle(Color.accentColor)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 20))
+    }
+
+    private func tip(_ icon: String, _ text: String) -> some View {
+        Label {
+            Text(text).font(.callout)
+        } icon: {
+            Image(systemName: icon).foregroundStyle(Color.accentColor)
         }
     }
 
@@ -243,10 +332,20 @@ struct ScanView: View {
             processNextImportedFile()
             return
         }
+        runOCR(images: [image], primaryFileName: fileName, source: source,
+               sourceFileName: sourceFileName, originalFileNames: originalFileNames)
+    }
+
+    /// Đọc chữ 1 hoặc nhiều ảnh (nối theo thứ tự) -> Parser -> màn Kiểm Lại.
+    private func runOCR(images: [UIImage], primaryFileName fileName: String, source: SourceType,
+                        sourceFileName: String? = nil, originalFileNames: [String] = []) {
         isProcessing = true
-        statusText = "Đang đọc hoá đơn…"
+        let waiting = scanQueue.count + importQueue.count
+        statusText = images.count > 1
+            ? "Đang đọc \(images.count) trang…"
+            : (waiting > 0 ? "Đang đọc hoá đơn… (còn \(waiting) tờ chờ)" : "Đang đọc hoá đơn…")
         errorText = nil
-        recognizeLines(in: image) { lines in
+        recognizeAll(images, index: 0, accumulated: []) { lines in
             DispatchQueue.main.async {
                 isProcessing = false
                 if lines.isEmpty {
@@ -270,9 +369,55 @@ struct ScanView: View {
     /// fileImporter, lúc đóng màn Review (onDismiss), và các nhánh lỗi của
     /// đường nạp file (để một file hỏng không chặn cả lô).
     private func processNextImportedFile() {
-        guard draft == nil, !isProcessing, !importQueue.isEmpty else { return }
+        guard draft == nil, !isProcessing else { return }
+        if !scanQueue.isEmpty {
+            let name = scanQueue.removeFirst()
+            guard let image = ImageStore.load(fileName: name) else {
+                errorText = "Không mở lại được ảnh trang đã quét."
+                processNextImportedFile()
+                return
+            }
+            runOCR(images: [image], primaryFileName: name, source: .camera)
+            return
+        }
+        guard !importQueue.isEmpty else { return }
         let url = importQueue.removeFirst()
         processImportedFile(url: url)
+    }
+
+    // MARK: v0.2 — quét nhiều trang
+
+    /// Mỗi trang là 1 hoá đơn riêng: lưu ảnh gốc của MỌI trang trước
+    /// (bằng chứng an toàn ngay cả khi app bị tắt giữa chừng), rồi đọc
+    /// lần lượt — mỗi tờ một màn Kiểm Lại.
+    private func queueSeparatePages(_ pages: [UIImage]) {
+        var names: [String] = []
+        for page in pages {
+            if let name = ImageStore.saveJPEG(page) {
+                names.append(name)
+            }
+        }
+        if names.count < pages.count {
+            errorText = "Có \(pages.count - names.count) trang không lưu được vào máy — anh kiểm tra dung lượng trống."
+        }
+        scanQueue.append(contentsOf: names)
+        processNextImportedFile()
+    }
+
+    /// 1 hoá đơn dài nhiều trang: lưu mọi trang làm bằng chứng, đọc chữ
+    /// từng trang rồi nối theo thứ tự trang thành 1 lượt đọc.
+    private func processLongReceipt(pages: [UIImage]) {
+        var names: [String] = []
+        for page in pages {
+            guard let name = ImageStore.saveJPEG(page) else {
+                for saved in names { ImageStore.delete(fileName: saved) }
+                errorText = "Không lưu được ảnh gốc vào máy — anh kiểm tra dung lượng trống giúp."
+                return
+            }
+            names.append(name)
+        }
+        guard let first = names.first else { return }
+        runOCR(images: pages, primaryFileName: first, source: .camera, originalFileNames: names)
     }
 
     private func processImportedFile(url: URL) {
@@ -414,6 +559,19 @@ struct ScanView: View {
         var text: String
         var confidence: Double
         var box: CGRect
+    }
+
+    /// Đọc lần lượt từng ảnh (tuần tự, ở luồng nền của recognizeLines) rồi
+    /// trả gộp các dòng theo đúng thứ tự trang.
+    private func recognizeAll(_ images: [UIImage], index: Int, accumulated: [OCRLine],
+                              completion: @escaping ([OCRLine]) -> Void) {
+        guard index < images.count else {
+            completion(accumulated)
+            return
+        }
+        recognizeLines(in: images[index]) { lines in
+            recognizeAll(images, index: index + 1, accumulated: accumulated + lines, completion: completion)
+        }
     }
 
     /// Vision VNRecognizeTextRequest — API cổ điển, ổn định từ iOS 13.

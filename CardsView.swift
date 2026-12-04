@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import UniformTypeIdentifiers
 
 /// Tab "Thẻ & Cài Đặt":
 /// - Đăng ký đuôi thẻ debit: thêm / sửa / NGƯNG (không xoá đuôi đã có hoá đơn).
@@ -9,6 +10,7 @@ struct CardsView: View {
     @Query(sort: \CardTail.createdAt) private var cardTails: [CardTail]
     @Environment(\.modelContext) private var modelContext
     @AppStorage("faceIDLockEnabled") private var lockEnabled = true
+    @AppStorage("lockGraceSeconds") private var lockGraceSeconds = 0
 
     @State private var formTarget: CardFormTarget? = nil
     @State private var pendingKindChange: PendingKindChange? = nil
@@ -45,15 +47,41 @@ struct CardsView: View {
                     }
                 }
 
-                Section("Cài Đặt") {
+                Section {
+                    NavigationLink {
+                        StorageSettingsView()
+                    } label: {
+                        Label("Lưu trữ & Sao lưu", systemImage: "externaldrive.fill.badge.timemachine")
+                    }
+                } footer: {
+                    Text("Sao lưu tự động mỗi ngày, xuất trọn gói ZIP, khôi phục, dọn file thừa.")
+                }
+
+                Section {
                     Toggle(isOn: $lockEnabled) {
                         Label("Khoá bằng Face ID", systemImage: "faceid")
                     }
-                    Text("Bật khoá: mỗi lần mở app phải xác nhận Face ID hoặc mật mã máy. Máy không có Face ID/mật mã thì app mở bình thường, không khoá cứng.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    LabeledContent("Nơi lưu ảnh gốc", value: "Trong app (Files → Sổ Hóa Đơn)")
-                    LabeledContent("Đọc hoá đơn", value: "Ngay trên máy, không gửi ra ngoài")
+                    if lockEnabled {
+                        Picker(selection: $lockGraceSeconds) {
+                            Text("Ngay lập tức").tag(0)
+                            Text("Sau 1 phút").tag(60)
+                            Text("Sau 5 phút").tag(300)
+                            Text("Sau 15 phút").tag(900)
+                        } label: {
+                            Label("Khoá lại khi rời app", systemImage: "timer")
+                        }
+                    }
+                } header: {
+                    Text("Bảo mật")
+                } footer: {
+                    Text("Bật khoá: mở app phải xác nhận Face ID hoặc mật mã máy; màn chuyển app được che mờ. Máy không có Face ID/mật mã thì app mở bình thường, không khoá cứng.")
+                }
+
+                Section("Về app") {
+                    LabeledContent("Phiên bản", value: ExportFormat.appVersion)
+                    LabeledContent("Bộ đọc", value: currentParserVersion)
+                    LabeledContent("Nơi lưu ảnh gốc", value: "Files → Sổ Hóa Đơn")
+                    LabeledContent("Đọc hoá đơn", value: "Ngay trên máy")
                 }
             }
             .navigationTitle("Thẻ & Cài Đặt")
@@ -294,5 +322,236 @@ struct CardFormView: View {
         )
         onComplete(data)
         dismiss()
+    }
+}
+
+// MARK: - v0.2: Lưu trữ & Sao lưu
+
+struct StorageSettingsView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Query private var receipts: [Receipt]
+    @AppStorage(BackupManager.autoBackupEnabledKey) private var autoBackup = true
+
+    @State private var stats: StorageStats? = nil
+    @State private var backups: [BackupInfo] = []
+    @State private var message: String? = nil
+    @State private var errorText: String? = nil
+    @State private var isWorking = false
+    @State private var exportItem: ExportItem? = nil
+    @State private var showRestoreImporter = false
+    @State private var showOrphanConfirm = false
+
+    var body: some View {
+        List {
+            Section("Tổng quan") {
+                LabeledContent("Số hoá đơn", value: "\(receipts.count)")
+                if let stats {
+                    LabeledContent("Ảnh / file gốc", value: "\(stats.imageFileCount) file · \(formatBytes(stats.imageBytes))")
+                    LabeledContent("Bản sao lưu", value: "\(stats.backupCount) bản · \(formatBytes(stats.backupBytes))")
+                } else {
+                    HStack { ProgressView(); Text("Đang đo dung lượng…").foregroundStyle(.secondary) }
+                }
+            }
+
+            Section {
+                Toggle(isOn: $autoBackup) {
+                    Label("Tự sao lưu mỗi ngày", systemImage: "clock.arrow.circlepath")
+                }
+                Button {
+                    backupNow()
+                } label: {
+                    Label("Sao lưu ngay", systemImage: "arrow.down.doc.fill")
+                }
+                .disabled(isWorking)
+                Button {
+                    exportFullArchive()
+                } label: {
+                    Label("Xuất trọn gói (ZIP: dữ liệu + mọi ảnh gốc)", systemImage: "shippingbox.fill")
+                }
+                .disabled(isWorking || receipts.isEmpty)
+            } header: {
+                Text("Sao lưu")
+            } footer: {
+                Text("Bản sao lưu nằm ở Files → Trên iPhone → Sổ Hóa Đơn → Backups, đi kèm bản sao lưu iPhone. Nên định kỳ xuất trọn gói ZIP ra iCloud Drive / máy tính để phòng mất máy. App chỉ tự dọn bản sao lưu TỰ ĐỘNG cũ (giữ 14 bản), không bao giờ xoá bản anh bấm tay.")
+            }
+
+            if !backups.isEmpty {
+                Section("Các bản sao lưu") {
+                    ForEach(backups) { info in
+                        HStack {
+                            Image(systemName: info.isAuto ? "clock.arrow.circlepath" : "hand.tap")
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(info.date, format: .dateTime.day().month().year().hour().minute())
+                                Text((info.isAuto ? "Tự động" : "Bấm tay") + " · " + formatBytes(info.size))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            ShareLink(item: info.url) {
+                                Image(systemName: "square.and.arrow.up")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) {
+                                try? FileManager.default.removeItem(at: info.url)
+                                refresh()
+                            } label: {
+                                Label("Xoá", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section {
+                Button {
+                    showRestoreImporter = true
+                } label: {
+                    Label("Khôi phục từ bản sao lưu…", systemImage: "arrow.uturn.backward.circle")
+                }
+                .disabled(isWorking)
+            } header: {
+                Text("Khôi phục")
+            } footer: {
+                Text("Chọn file .json sao lưu (có thể chọn kèm các ảnh trong thư mục ReceiptImages của gói ZIP đã giải nén). Khôi phục chỉ THÊM tờ còn thiếu — không ghi đè, không xoá tờ đang có.")
+            }
+
+            if let stats, !stats.orphanNames.isEmpty {
+                Section {
+                    Button(role: .destructive) {
+                        showOrphanConfirm = true
+                    } label: {
+                        Label("Dọn \(stats.orphanNames.count) file thừa (\(formatBytes(stats.orphanBytes)))", systemImage: "trash.slash")
+                    }
+                } header: {
+                    Text("Dọn dẹp")
+                } footer: {
+                    Text("File ảnh trong kho không thuộc hoá đơn nào (vd quét rồi bỏ không lưu ở bản cũ), đã quá 1 ngày.")
+                }
+            }
+
+            if isWorking {
+                Section { HStack { ProgressView(); Text("Đang xử lý…").foregroundStyle(.secondary) } }
+            }
+            if let message {
+                Section { Label(message, systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
+            }
+            if let errorText {
+                Section { Label(errorText, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red) }
+            }
+        }
+        .navigationTitle("Lưu trữ & Sao lưu")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { refresh() }
+        .refreshable { refresh() }
+        .sheet(item: $exportItem) { item in
+            ActivityView(items: [item.url])
+        }
+        .fileImporter(isPresented: $showRestoreImporter,
+                      allowedContentTypes: [.json, .jpeg, .png, .heic, .pdf],
+                      allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls): restore(urls)
+            case .failure(let error): errorText = "Không mở được file: \(error.localizedDescription)"
+            }
+        }
+        .confirmationDialog("Xoá vĩnh viễn \(stats?.orphanNames.count ?? 0) file thừa?",
+                            isPresented: $showOrphanConfirm, titleVisibility: .visible) {
+            Button("Xoá file thừa", role: .destructive) { deleteOrphans() }
+            Button("Huỷ", role: .cancel) {}
+        } message: {
+            Text("Các file này không gắn với hoá đơn nào trong sổ.")
+        }
+    }
+
+    private func referencedFileNames() -> Set<String> {
+        var names = Set<String>()
+        for receipt in receipts {
+            for name in receipt.evidenceFileNames { names.insert(name) }
+        }
+        return names
+    }
+
+    private func refresh() {
+        backups = BackupManager.listBackups()
+        let referenced = referencedFileNames()
+        Task {
+            let computed = await Task.detached(priority: .utility) {
+                StorageStats.compute(referenced: referenced)
+            }.value
+            stats = computed
+        }
+    }
+
+    private func clearMessages() {
+        message = nil
+        errorText = nil
+    }
+
+    private func backupNow() {
+        clearMessages()
+        do {
+            let url = try BackupManager.writeBackup(context: modelContext, auto: false)
+            message = "Đã sao lưu: \(url.lastPathComponent)"
+        } catch {
+            errorText = "Sao lưu thất bại: \(error.localizedDescription)"
+        }
+        refresh()
+    }
+
+    private func exportFullArchive() {
+        clearMessages()
+        isWorking = true
+        ExportCenter.cleanExports()
+        let backupURL: URL
+        do {
+            backupURL = try BackupManager.writeBackup(context: modelContext, auto: false)
+        } catch {
+            isWorking = false
+            errorText = "Sao lưu thất bại: \(error.localizedDescription)"
+            return
+        }
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<URL, Error> in
+                do {
+                    let url = try ExportCenter.buildFullArchive(backupURL: backupURL)
+                    return .success(url)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            isWorking = false
+            switch result {
+            case .success(let url): exportItem = ExportItem(url: url)
+            case .failure(let error): errorText = "Không tạo được gói ZIP: \(error.localizedDescription)"
+            }
+            refresh()
+        }
+    }
+
+    private func restore(_ urls: [URL]) {
+        clearMessages()
+        do {
+            let report = try BackupManager.restore(from: urls, context: modelContext)
+            message = report.summary
+        } catch {
+            errorText = error.localizedDescription
+        }
+        refresh()
+    }
+
+    private func deleteOrphans() {
+        guard let stats else { return }
+        // Kiểm lại ngay trước khi xoá: chỉ xoá file VẪN không thuộc tờ nào.
+        let referenced = referencedFileNames()
+        var removed = 0
+        for name in stats.orphanNames where !referenced.contains(name) {
+            ImageStore.delete(fileName: name)
+            removed += 1
+        }
+        message = "Đã dọn \(removed) file thừa."
+        refresh()
     }
 }

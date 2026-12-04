@@ -7,9 +7,10 @@ on:
 
 jobs:
   build:
-    # macos-26 = Xcode 26: can cho TestB (SDK iOS 26); app chinh build
-    # duoi Xcode 26 van duoc (deployment target nam o project.yml).
-    runs-on: macos-15
+    # v0.2: app dung API iOS 26 (Liquid Glass, Tab moi) -> deployment
+    # target 26.0 trong project.yml. Runner macos-26 + chon Xcode MOI NHAT
+    # co tren may (Xcode 27 neu runner da co, khong thi Xcode 26).
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -33,9 +34,11 @@ jobs:
           echo "PROJ=$PROJ" >> "$GITHUB_ENV"
           echo "NAME=$NAME" >> "$GITHUB_ENV"
 
-      - name: Select Xcode 26
+      - name: Select newest Xcode (27 neu co, toi thieu 26)
         run: |
-          XC=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          ls -d /Applications/Xcode_*.app || true
+          XC=$(ls -d /Applications/Xcode_2[6-9]*.app | grep -v -i beta | sort -V | tail -1)
+          if [ -z "$XC" ]; then XC=$(ls -d /Applications/Xcode_2[6-9]*.app | sort -V | tail -1); fi
           echo "Using $XC"
           sudo xcode-select -s "$XC"
           xcodebuild -version

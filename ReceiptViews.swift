@@ -124,8 +124,10 @@ func vendorSourceText(_ source: String?) -> String? {
 /// (WP2/WP3 — vd file PDF nguyên byte) qua allOriginalImageFileNames:
 /// chỉ cần MỘT file còn tải được là bằng chứng còn. ImageStore.load với
 /// tên .pdf tự render trang 1 nên PDF gốc cũng tính là còn bằng chứng.
+/// TỐI ƯU (v0.2): chỉ kiểm file CÒN TRÊN MÁY, không giải mã ảnh / render
+/// PDF như trước (trước đây mỗi lần vẽ màn Chi Tiết là mở hết mọi ảnh gốc).
 func receiptHasOriginalImage(_ receipt: Receipt) -> Bool {
-    receipt.allOriginalImageFileNames.contains { ImageStore.load(fileName: $0) != nil }
+    receipt.allOriginalImageFileNames.contains { ImageStore.fileExists($0) }
 }
 
 func receiptFlags(_ receipt: Receipt) -> [String] {
@@ -168,25 +170,22 @@ struct ReceiptRowView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            if let image = ImageStore.load(fileName: receipt.imageFileName) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 44, height: 56)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-            } else {
-                Image(systemName: "doc.text")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 44, height: 56)
-            }
+            // v0.2: ảnh nhỏ giải mã nền + cache (trước: đọc nguyên ảnh gốc
+            // vài MB ngay trong lúc vẽ mỗi dòng).
+            ReceiptThumbnailView(fileName: receipt.imageFileName)
             VStack(alignment: .leading, spacing: 3) {
                 Text(receipt.vendor.isEmpty ? "(Chưa rõ tiệm)" : receipt.vendor)
                     .font(.body.weight(.semibold))
                     .lineLimit(1)
-                Text(receipt.date, format: .dateTime.day().month().year())
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text(receipt.date, format: .dateTime.day().month().year())
+                    if !receipt.category.isEmpty {
+                        Text("· \(receipt.category)")
+                            .lineLimit(1)
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
                 HStack(spacing: 6) {
                     ClassificationBadge(kind: receipt.classification, cardLast4: receipt.cardLast4)
                     if receipt.status == .needsReview {
@@ -196,10 +195,19 @@ struct ReceiptRowView: View {
                     }
                 }
             }
-            Spacer()
-            Text(formatMoney(optionalCents: receipt.totalCents))
-                .font(.body.weight(.semibold))
-                .monospacedDigit()
+            Spacer(minLength: 4)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(formatMoney(optionalCents: receipt.totalCents))
+                    .font(.body.weight(.semibold))
+                    .monospacedDigit()
+                    .strikethrough(receipt.excludedFromTotals)
+                    .foregroundStyle(receipt.excludedFromTotals ? .secondary : .primary)
+                if receipt.excludedFromTotals {
+                    Text("không tính")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
         .padding(.vertical, 2)
     }
@@ -207,83 +215,175 @@ struct ReceiptRowView: View {
 
 // MARK: - Danh sách hoá đơn (gom theo tháng, có tổng chạy theo bộ lọc)
 
+enum ReceiptSortOrder: String, CaseIterable, Identifiable {
+    case newest, oldest, amountHigh, amountLow, vendor
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .newest: return "Mới nhất trước"
+        case .oldest: return "Cũ nhất trước"
+        case .amountHigh: return "Tiền nhiều nhất"
+        case .amountLow: return "Tiền ít nhất"
+        case .vendor: return "Theo tên tiệm"
+        }
+    }
+    /// Sắp theo ngày thì gom theo tháng; sắp kiểu khác thì hiện 1 danh sách phẳng.
+    var groupsByMonth: Bool { self == .newest || self == .oldest }
+}
+
+enum ReceiptStatusFilter: String, CaseIterable, Identifiable {
+    case all, needsReview, reviewed, missingImage, excluded
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .all: return "Mọi trạng thái"
+        case .needsReview: return "Chờ duyệt"
+        case .reviewed: return "Đã duyệt"
+        case .missingImage: return "Thiếu ảnh gốc"
+        case .excluded: return "Không tính vào tổng"
+        }
+    }
+}
+
+/// Tìm không phân biệt hoa/thường VÀ không phân biệt dấu:
+/// gõ "hoa don" vẫn ra "hoá đơn", gõ "sams" ra "SAM'S".
+func textMatches(_ haystack: String, _ needle: String) -> Bool {
+    guard !needle.isEmpty else { return true }
+    return haystack.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+}
+
 struct ReceiptListView: View {
     var onlyNeedsReview: Bool = false
+    /// v0.2: false khi được đẩy vào từ một NavigationStack khác (Trang
+    /// Chủ) — tránh NavigationStack lồng nhau (cờ rủi ro #5 của Build 1).
+    var embedInNavigation: Bool = true
 
     @Query(sort: \Receipt.date, order: .reverse) private var receipts: [Receipt]
+    @Environment(\.modelContext) private var modelContext
     @State private var searchText = ""
     @State private var kindFilter: Classification? = nil
+    @State private var statusFilter: ReceiptStatusFilter = .all
+    @State private var yearFilter: Int? = nil
+    @State private var sortOrder: ReceiptSortOrder = .newest
+    @State private var pendingDelete: Receipt? = nil
+    @State private var exportItem: ExportItem? = nil
+    @State private var exportError: String? = nil
 
-    private var filtered: [Receipt] {
-        receipts.filter { receipt in
+    private var availableYears: [Int] {
+        Array(Set(receipts.map(\.taxYear))).sorted(by: >)
+    }
+
+    private var hasActiveFilter: Bool {
+        kindFilter != nil || statusFilter != .all || yearFilter != nil
+    }
+
+    private func computeFiltered() -> [Receipt] {
+        let needle = searchText.trimmingCharacters(in: .whitespaces)
+        // Gõ số tiền ("216.80", "$216.8") -> tìm cả theo tổng tiền.
+        let needleCents: Int? = needle.rangeOfCharacter(from: .decimalDigits) != nil ? dollarsTextToCents(needle) : nil
+        let list = receipts.filter { receipt in
             if onlyNeedsReview && receipt.status != .needsReview { return false }
             if let kindFilter, receipt.classification != kindFilter { return false }
-            if !searchText.isEmpty {
-                let needle = searchText.lowercased()
-                let inVendor = receipt.vendor.lowercased().contains(needle)
-                let inCategory = receipt.category.lowercased().contains(needle)
-                let inItems = receipt.items.contains { $0.name.lowercased().contains(needle) }
-                let inText = receipt.ocrRawText.lowercased().contains(needle)
-                if !(inVendor || inCategory || inItems || inText) { return false }
+            if let yearFilter, receipt.taxYear != yearFilter { return false }
+            switch statusFilter {
+            case .all: break
+            case .needsReview: if receipt.status != .needsReview { return false }
+            case .reviewed: if receipt.status != .reviewed { return false }
+            case .missingImage: if receiptHasOriginalImage(receipt) { return false }
+            case .excluded: if !receipt.excludedFromTotals { return false }
+            }
+            if !needle.isEmpty {
+                if let needleCents, receipt.totalCents == needleCents { return true }
+                if textMatches(receipt.vendor, needle) { return true }
+                if textMatches(receipt.category, needle) { return true }
+                if textMatches(receipt.note, needle) { return true }
+                if textMatches(receipt.businessPurpose, needle) { return true }
+                if let last4 = receipt.cardLast4, last4 == needle { return true }
+                if receipt.items.contains(where: { textMatches($0.name, needle) }) { return true }
+                return textMatches(receipt.ocrRawText, needle)
             }
             return true
         }
+        switch sortOrder {
+        case .newest: return list
+        case .oldest: return list.reversed()
+        case .amountHigh: return list.sorted { ($0.totalCents ?? Int.min) > ($1.totalCents ?? Int.min) }
+        case .amountLow: return list.sorted { ($0.totalCents ?? Int.max) < ($1.totalCents ?? Int.max) }
+        case .vendor: return list.sorted { $0.vendor.localizedCaseInsensitiveCompare($1.vendor) == .orderedAscending }
+        }
     }
 
-    private var monthGroups: [(key: String, title: String, items: [Receipt])] {
+    private func monthGroups(_ filtered: [Receipt]) -> [(key: String, title: String, items: [Receipt])] {
         let calendar = Calendar.current
-        let grouped = Dictionary(grouping: filtered) { receipt -> DateComponents in
-            calendar.dateComponents([.year, .month], from: receipt.date)
+        var order: [String] = []
+        var buckets: [String: (title: String, items: [Receipt])] = [:]
+        // filtered đã sắp theo ngày -> giữ nguyên thứ tự, chỉ cắt theo tháng.
+        for receipt in filtered {
+            let comps = calendar.dateComponents([.year, .month], from: receipt.date)
+            let key = "\(comps.year ?? 0)-\(comps.month ?? 0)"
+            if buckets[key] == nil {
+                order.append(key)
+                buckets[key] = (title: "Tháng \(comps.month ?? 0)/\(comps.year ?? 0)", items: [])
+            }
+            buckets[key]?.items.append(receipt)
         }
-        return grouped.keys
-            .sorted { a, b in
-                if (a.year ?? 0) != (b.year ?? 0) { return (a.year ?? 0) > (b.year ?? 0) }
-                return (a.month ?? 0) > (b.month ?? 0)
-            }
-            .map { comps in
-                let items = (grouped[comps] ?? []).sorted { $0.date > $1.date }
-                let title = "Tháng \(comps.month ?? 0)/\(comps.year ?? 0)"
-                let key = "\(comps.year ?? 0)-\(comps.month ?? 0)"
-                return (key: key, title: title, items: items)
-            }
+        return order.map { key in (key: key, title: buckets[key]?.title ?? key, items: buckets[key]?.items ?? []) }
     }
 
     private func sum(of kind: Classification, in items: [Receipt]) -> Int {
-        items.filter { $0.classification == kind }.reduce(0) { $0 + ($1.totalCents ?? 0) }
+        items.reduce(0) { $0 + ($1.classification == kind ? $1.totalForSums : 0) }
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                // Running total của đúng tập đang lọc/tìm (chuẩn Copilot Money).
-                Section {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Tổng \(filtered.count) hoá đơn đang hiện")
+        if embedInNavigation {
+            NavigationStack { content }
+        } else {
+            content
+        }
+    }
+
+    private var content: some View {
+        // TỐI ƯU (v0.2): lọc + tìm MỘT lần mỗi lần vẽ (bản cũ gọi lại bộ
+        // lọc ~7 lần: đếm, 3 tổng, nhóm tháng… mỗi lần quét cả văn OCR).
+        let filtered = computeFiltered()
+        let personal = sum(of: .personal, in: filtered)
+        let business = sum(of: .business, in: filtered)
+        let unknown = sum(of: .unknown, in: filtered)
+        return List {
+            // Running total của đúng tập đang lọc/tìm (chuẩn Copilot Money).
+            Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Tổng \(filtered.count) hoá đơn đang hiện")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 14) {
+                        Label(formatMoney(cents: personal), systemImage: "person.fill")
+                            .foregroundStyle(Theme.personalColor)
+                        Label(formatMoney(cents: business), systemImage: "briefcase.fill")
+                            .foregroundStyle(Theme.businessColor)
+                    }
+                    .font(.callout.weight(.semibold))
+                    .monospacedDigit()
+                    if unknown != 0 {
+                        Text("Chưa rõ: \(formatMoney(cents: unknown))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        HStack(spacing: 14) {
-                            Label(formatMoney(cents: sum(of: .personal, in: filtered)), systemImage: "person.fill")
-                                .foregroundStyle(Theme.personalColor)
-                            Label(formatMoney(cents: sum(of: .business, in: filtered)), systemImage: "briefcase.fill")
-                                .foregroundStyle(Theme.businessColor)
+                    }
+                    if hasActiveFilter {
+                        Button("Bỏ mọi bộ lọc") {
+                            kindFilter = nil
+                            statusFilter = .all
+                            yearFilter = nil
                         }
-                        .font(.callout.weight(.semibold))
-                        .monospacedDigit()
-                        if sum(of: .unknown, in: filtered) != 0 {
-                            Text("Chưa rõ: \(formatMoney(cents: sum(of: .unknown, in: filtered)))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                        .font(.caption)
                     }
                 }
-                ForEach(monthGroups, id: \.key) { group in
+            }
+            if sortOrder.groupsByMonth {
+                ForEach(monthGroups(filtered), id: \.key) { group in
                     Section {
                         ForEach(group.items) { receipt in
-                            NavigationLink {
-                                ReceiptDetailView(receipt: receipt)
-                            } label: {
-                                ReceiptRowView(receipt: receipt)
-                            }
+                            row(receipt)
                         }
                     } header: {
                         HStack {
@@ -294,33 +394,144 @@ struct ReceiptListView: View {
                         }
                     }
                 }
-            }
-            .overlay {
-                if filtered.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: onlyNeedsReview ? "checkmark.circle" : "doc.text.magnifyingglass")
-                            .font(.largeTitle)
-                            .foregroundStyle(.secondary)
-                        Text(onlyNeedsReview ? "Đã phân loại xong hết ✓" : "Chưa có hoá đơn nào khớp")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+            } else {
+                Section {
+                    ForEach(filtered) { receipt in
+                        row(receipt)
                     }
                 }
             }
-            .navigationTitle(onlyNeedsReview ? "Hộp Chờ Duyệt" : "Hoá Đơn")
-            .searchable(text: $searchText, prompt: "Tìm tiệm, món, mục…")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button("Tất cả") { kindFilter = nil }
-                        Button("Cá nhân") { kindFilter = .personal }
-                        Button("Business") { kindFilter = .business }
-                        Button("Chưa rõ") { kindFilter = .unknown }
-                    } label: {
-                        Label("Lọc", systemImage: "line.3.horizontal.decrease.circle")
+            if let exportError {
+                Section {
+                    Text(exportError).foregroundStyle(.red).font(.callout)
+                }
+            }
+        }
+        .overlay {
+            if filtered.isEmpty {
+                ContentUnavailableView {
+                    Label(onlyNeedsReview ? "Đã phân loại xong hết" : "Chưa có hoá đơn nào khớp",
+                          systemImage: onlyNeedsReview ? "checkmark.circle" : "doc.text.magnifyingglass")
+                } description: {
+                    if !searchText.isEmpty || hasActiveFilter {
+                        Text("Thử bỏ bớt bộ lọc hoặc đổi từ khoá.")
                     }
                 }
             }
+        }
+        .navigationTitle(onlyNeedsReview ? "Hộp Chờ Duyệt" : "Hoá Đơn")
+        .searchable(text: $searchText, prompt: "Tìm tiệm, món, mục, ghi chú, số tiền…")
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Menu {
+                    Picker("Loại", selection: $kindFilter) {
+                        Text("Mọi loại").tag(Classification?.none)
+                        Text("Cá nhân").tag(Classification?.some(.personal))
+                        Text("Business").tag(Classification?.some(.business))
+                        Text("Chưa rõ").tag(Classification?.some(.unknown))
+                    }
+                    if !onlyNeedsReview {
+                        Picker("Trạng thái", selection: $statusFilter) {
+                            ForEach(ReceiptStatusFilter.allCases) { option in
+                                Text(option.label).tag(option)
+                            }
+                        }
+                    }
+                    Picker("Năm thuế", selection: $yearFilter) {
+                        Text("Mọi năm").tag(Int?.none)
+                        ForEach(availableYears, id: \.self) { year in
+                            Text(String(year)).tag(Int?.some(year))
+                        }
+                    }
+                    Picker("Sắp xếp", selection: $sortOrder) {
+                        ForEach(ReceiptSortOrder.allCases) { option in
+                            Text(option.label).tag(option)
+                        }
+                    }
+                } label: {
+                    Label("Lọc", systemImage: hasActiveFilter
+                          ? "line.3.horizontal.decrease.circle.fill"
+                          : "line.3.horizontal.decrease.circle")
+                }
+                Button {
+                    exportCSV(filtered)
+                } label: {
+                    Label("Xuất CSV", systemImage: "square.and.arrow.up")
+                }
+                .disabled(filtered.isEmpty)
+            }
+        }
+        .confirmationDialog(
+            "Xoá hẳn hoá đơn \(pendingDelete?.vendor ?? "") và ảnh gốc?",
+            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Xoá", role: .destructive) {
+                if let receipt = pendingDelete {
+                    ReceiptStore.delete(receipt, context: modelContext)
+                }
+                pendingDelete = nil
+            }
+            Button("Huỷ", role: .cancel) { pendingDelete = nil }
+        }
+        .sheet(item: $exportItem) { item in
+            ActivityView(items: [item.url])
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ receipt: Receipt) -> some View {
+        NavigationLink {
+            ReceiptDetailView(receipt: receipt)
+        } label: {
+            ReceiptRowView(receipt: receipt)
+        }
+        // v0.2: vuốt nhanh — duyệt ngay / xoá (có hỏi lại).
+        .swipeActions(edge: .leading) {
+            if receipt.status == .needsReview {
+                Button {
+                    receipt.status = .reviewed
+                    receipt.reviewedAt = Date()
+                    try? modelContext.save()
+                } label: {
+                    Label("Duyệt", systemImage: "checkmark.circle.fill")
+                }
+                .tint(.green)
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                pendingDelete = receipt
+            } label: {
+                Label("Xoá", systemImage: "trash")
+            }
+        }
+        .contextMenu {
+            if !receipt.imageFileName.isEmpty && ImageStore.fileExists(receipt.imageFileName) {
+                ShareLink(item: ImageStore.url(for: receipt.imageFileName)) {
+                    Label("Chia sẻ ảnh gốc", systemImage: "square.and.arrow.up")
+                }
+            }
+            Button {
+                receipt.excludedFromTotals.toggle()
+                try? modelContext.save()
+            } label: {
+                Label(receipt.excludedFromTotals ? "Tính lại vào tổng" : "Không tính vào tổng (bản trùng)",
+                      systemImage: receipt.excludedFromTotals ? "plus.circle" : "minus.circle")
+            }
+        }
+    }
+
+    private func exportCSV(_ list: [Receipt]) {
+        exportError = nil
+        ExportCenter.cleanExports()
+        let dtos = list.map { BackupReceipt($0) }
+        let name = "SoHoaDon-\(ExportFormat.stampFormatter.string(from: Date()))"
+        do {
+            let url = try ExportCenter.writeCSV(dtos, baseName: name)
+            exportItem = ExportItem(url: url)
+        } catch {
+            exportError = "Không tạo được file CSV: \(error.localizedDescription)"
         }
     }
 }
@@ -352,12 +563,34 @@ struct ReceiptDetailView: View {
     // chữ hơn) lẫn tờ đang thiếu ảnh (nút nằm cạnh 2 nút gắn lại).
     @State private var showRescanCamera = false
     @State private var rescanError: String? = nil
+    // v0.2: sửa số liệu SAU khi đã lưu (trước đây chỉ sửa được ở màn
+    // Kiểm Lại — lưu rồi thì số sai phải xoá tờ chụp lại).
+    @State private var isEditingFields = false
+    @State private var editVendor = ""
+    @State private var editDate = Date()
+    @State private var editSubtotal = ""
+    @State private var editTax = ""
+    @State private var editTip = ""
+    @State private var editTotal = ""
+    @State private var editError: String? = nil
+    @State private var noteText: String
+    @State private var attendeesText: String
+    @State private var excludedFromTotals: Bool
+    @State private var isReturn: Bool
 
     init(receipt: Receipt) {
         self.receipt = receipt
         _selectedKind = State(initialValue: receipt.classification)
         _selectedCategory = State(initialValue: receipt.category)
         _purposeText = State(initialValue: receipt.businessPurpose)
+        _noteText = State(initialValue: receipt.note)
+        _attendeesText = State(initialValue: receipt.mealsAttendees)
+        _excludedFromTotals = State(initialValue: receipt.excludedFromTotals)
+        _isReturn = State(initialValue: receipt.isReturn)
+    }
+
+    private var needsAttendees: Bool {
+        selectedCategory == "Ăn Uống (Meals)" || selectedCategory == "Đi Lại (Travel)"
     }
 
     private var categoryOptions: [String] {
@@ -385,15 +618,81 @@ struct ReceiptDetailView: View {
                 || receipt.status == .needsReview)
     }
 
+    /// v0.2: thẻ đầu trang — tiệm, SỐ TIỀN LỚN, ngày, loại, trạng thái:
+    /// điều anh cần biết nhất nằm ngay trên cùng, không phải cuộn tìm.
+    private var headerCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top) {
+                Image(systemName: Categories.icon(for: receipt.category))
+                    .font(.title3)
+                    .foregroundStyle(receipt.classification.color)
+                    .frame(width: 40, height: 40)
+                    .glassEffect(.regular.tint(receipt.classification.color.opacity(0.2)), in: .circle)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(receipt.vendor.isEmpty ? "(Chưa rõ tiệm)" : receipt.vendor)
+                        .font(.headline)
+                        .lineLimit(2)
+                    Text(receipt.date, format: .dateTime.weekday(.wide).day().month().year().hour().minute())
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            Text(formatMoney(optionalCents: receipt.totalCents))
+                .font(.system(size: 40, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .minimumScaleFactor(0.6)
+                .lineLimit(1)
+                .strikethrough(receipt.excludedFromTotals)
+            HStack(spacing: 8) {
+                ClassificationBadge(kind: receipt.classification, cardLast4: receipt.cardLast4)
+                if receipt.status == .needsReview {
+                    Label("Chờ duyệt", systemImage: "tray.full.fill")
+                        .font(.caption.bold())
+                        .foregroundStyle(.orange)
+                } else {
+                    Label("Đã duyệt", systemImage: "checkmark.seal.fill")
+                        .font(.caption.bold())
+                        .foregroundStyle(.green)
+                }
+                if receipt.isReturn {
+                    Label("Trả hàng", systemImage: "arrow.uturn.backward")
+                        .font(.caption.bold())
+                        .foregroundStyle(.purple)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassEffect(.regular, in: .rect(cornerRadius: 22))
+    }
+
     var body: some View {
         List {
-            if let image = ImageStore.load(fileName: receipt.imageFileName) {
+            Section {
+                headerCard
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .listRowBackground(Color.clear)
+            }
+
+            if ImageStore.fileExists(receipt.imageFileName) {
                 Section("Ảnh gốc (bằng chứng)") {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxHeight: 320)
-                        .frame(maxWidth: .infinity)
+                    // v0.2: tải nền + cache, chạm để phóng to xem từng chữ.
+                    EvidenceImageView(fileName: receipt.imageFileName)
+                    let extraPages = receipt.evidenceFileNames.filter { $0 != receipt.imageFileName && ImageStore.fileExists($0) }
+                    if !extraPages.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                ForEach(Array(extraPages.enumerated()), id: \.element) { index, name in
+                                    EvidencePageButton(fileName: name, index: index + 1)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                    ShareLink(item: ImageStore.url(for: receipt.imageFileName)) {
+                        Label("Chia sẻ / lưu ảnh gốc ra ngoài", systemImage: "square.and.arrow.up")
+                    }
                     // SCANPRO: tờ giấy còn trong tay thì chụp lại thành
                     // bản quét phẳng, tương phản cao, rõ chữ (như máy
                     // scan chuyên nghiệp) ngay tại đây — thay cho ảnh
@@ -469,7 +768,36 @@ struct ReceiptDetailView: View {
                 }
             }
 
-            Section("Thông tin") {
+            if isEditingFields {
+                Section {
+                    TextField("Tiệm / Vendor", text: $editVendor)
+                    DatePicker("Ngày", selection: $editDate, displayedComponents: [.date, .hourAndMinute])
+                    editMoneyRow("Subtotal", $editSubtotal)
+                    editMoneyRow("Thuế (Tax)", $editTax)
+                    editMoneyRow("Tip", $editTip)
+                    editMoneyRow("TỔNG (Total)", $editTotal)
+                    if !receipt.taxLines.isEmpty {
+                        Text("Sửa ô thuế khác tổng các dòng thuế đã đọc thì app bỏ chi tiết từng dòng thuế, chỉ giữ tổng thuế anh nhập.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let editError {
+                        Text(editError).font(.callout).foregroundStyle(.red)
+                    }
+                    HStack {
+                        Button("Huỷ") { isEditingFields = false; editError = nil }
+                            .buttonStyle(.bordered)
+                        Spacer()
+                        Button("Lưu số liệu") { commitFieldEdits() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                } header: {
+                    Text("Sửa số liệu")
+                } footer: {
+                    Text("Trường anh sửa tay được ghi nhận riêng (phân biệt số máy đọc với số anh nhập).")
+                }
+            } else {
+            Section {
                 LabeledContent("Tiệm", value: receipt.vendor.isEmpty ? "—" : receipt.vendor)
                 // WP5 bước 3: bằng chứng liên hệ tiệm ĐÃ LƯU (model WP2) —
                 // chỉ hiện khi có dữ liệu; bản ghi cũ (trước WP5) để trống
@@ -501,6 +829,9 @@ struct ReceiptDetailView: View {
                     }
                     LabeledContent("Thuế (tổng)") { moneyText(receipt.taxTotalCents) }
                 }
+                if let tip = receipt.tipAmountCents {
+                    LabeledContent("Tip") { moneyText(tip) }
+                }
                 LabeledContent("TỔNG") { moneyText(receipt.totalCents).bold() }
                 if let last4 = receipt.cardLast4 {
                     LabeledContent("Thẻ", value: "\(receipt.cardBrand ?? "Thẻ") •• \(last4)")
@@ -513,6 +844,21 @@ struct ReceiptDetailView: View {
                 LabeledContent("Bản bộ đọc của app") {
                     Text(currentParserVersion).font(.caption).foregroundStyle(.secondary)
                 }
+                if !receipt.userEnteredFieldNames.isEmpty {
+                    LabeledContent("Anh sửa tay") {
+                        Text(receipt.userEnteredFieldNames.map(fieldLabel).joined(separator: ", "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Button {
+                    beginFieldEdits()
+                } label: {
+                    Label("Sửa số liệu (tiệm, ngày, tiền)", systemImage: "pencil")
+                }
+            } header: {
+                Text("Thông tin")
+            }
             }
 
             // REPARSE: đọc lại tờ cũ bằng bộ đọc hiện hành, cập nhật số
@@ -571,12 +917,16 @@ struct ReceiptDetailView: View {
                 .pickerStyle(.segmented)
                 Picker("Mục", selection: $selectedCategory) {
                     ForEach(categoryOptions, id: \.self) { option in
-                        Text(option).tag(option)
+                        Label(option, systemImage: Categories.icon(for: option)).tag(option)
                     }
                 }
                 if selectedKind == .business {
                     TextField("Mục đích business (mua để làm gì)", text: $purposeText, axis: .vertical)
+                    if needsAttendees {
+                        TextField("Ăn/đi với ai, quan hệ business", text: $attendeesText, axis: .vertical)
+                    }
                 }
+                TextField("Ghi chú (tìm kiếm được)", text: $noteText, axis: .vertical)
                 Button("Lưu thay đổi") { saveChanges() }
                 if savedNote {
                     Text("Đã lưu ✓").font(.caption).foregroundStyle(.green)
@@ -603,9 +953,29 @@ struct ReceiptDetailView: View {
             }
 
             Section {
+                Toggle(isOn: $excludedFromTotals) {
+                    Label("Không tính vào tổng (bản trùng)", systemImage: "minus.circle")
+                }
+                .onChange(of: excludedFromTotals) { _, newValue in
+                    receipt.excludedFromTotals = newValue
+                    try? modelContext.save()
+                }
+                Toggle(isOn: $isReturn) {
+                    Label("Hoá đơn trả hàng / hoàn tiền", systemImage: "arrow.uturn.backward.circle")
+                }
+                .onChange(of: isReturn) { _, newValue in
+                    receipt.isReturn = newValue
+                    try? modelContext.save()
+                }
+            } footer: {
+                Text("Tờ không tính vào tổng vẫn được giữ làm bằng chứng, chỉ không cộng vào các con số tổng và báo cáo.")
+            }
+
+            Section {
                 if receipt.status == .needsReview {
                     Button {
                         receipt.status = .reviewed
+                        receipt.reviewedAt = Date()
                         try? modelContext.save()
                     } label: {
                         Label("Duyệt — đã kiểm, cho vào sổ chính thức", systemImage: "checkmark.circle.fill")
@@ -621,11 +991,33 @@ struct ReceiptDetailView: View {
         }
         .navigationTitle("Chi Tiết Hoá Đơn")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Button {
+                        beginFieldEdits()
+                    } label: {
+                        Label("Sửa số liệu", systemImage: "pencil")
+                    }
+                    if ImageStore.fileExists(receipt.imageFileName) {
+                        ShareLink(item: ImageStore.url(for: receipt.imageFileName)) {
+                            Label("Chia sẻ ảnh gốc", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    Divider()
+                    Button(role: .destructive) { showDeleteConfirm = true } label: {
+                        Label("Xoá hoá đơn", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
+        }
         .confirmationDialog("Xoá hẳn hoá đơn này và ảnh gốc?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
             Button("Xoá", role: .destructive) {
-                ImageStore.delete(fileName: receipt.imageFileName)
-                modelContext.delete(receipt)
-                try? modelContext.save()
+                // v0.2: xoá MỌI file bằng chứng của tờ (bản cũ để sót PDF
+                // gốc / bản quét lại thành file mồ côi chiếm dung lượng).
+                ReceiptStore.delete(receipt, context: modelContext)
                 dismiss()
             }
             Button("Huỷ", role: .cancel) {}
@@ -679,6 +1071,88 @@ struct ReceiptDetailView: View {
 
     private func moneyText(_ cents: Int?) -> Text {
         Text(formatMoney(optionalCents: cents)).monospacedDigit()
+    }
+
+    private func editMoneyRow(_ title: String, _ binding: Binding<String>) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            TextField("0.00", text: binding)
+                .keyboardType(.numbersAndPunctuation)
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .frame(width: 120)
+        }
+    }
+
+    private func fieldLabel(_ key: String) -> String {
+        switch key {
+        case "vendor": return "tiệm"
+        case "date": return "ngày"
+        case "subtotal": return "subtotal"
+        case "tax": return "thuế"
+        case "tip": return "tip"
+        case "total": return "tổng"
+        default: return key
+        }
+    }
+
+    private func beginFieldEdits() {
+        editVendor = receipt.vendor
+        editDate = receipt.date
+        editSubtotal = centsToDollarsText(receipt.subtotalCents)
+        editTax = centsToDollarsText(receipt.taxTotalCents)
+        editTip = centsToDollarsText(receipt.tipAmountCents)
+        editTotal = centsToDollarsText(receipt.totalCents)
+        editError = nil
+        isEditingFields = true
+    }
+
+    /// Ô tiền: rỗng -> nil (chưa có số); gõ sai -> báo lỗi, không lưu.
+    private func parseMoneyField(_ text: String, name: String) -> (ok: Bool, cents: Int?) {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return (true, nil) }
+        guard let cents = dollarsTextToCents(trimmed) else {
+            editError = "Ô \(name) không phải số tiền hợp lệ (vd 216.80)."
+            return (false, nil)
+        }
+        return (true, cents)
+    }
+
+    private func commitFieldEdits() {
+        let subtotal = parseMoneyField(editSubtotal, name: "Subtotal")
+        let tax = parseMoneyField(editTax, name: "Thuế")
+        let tip = parseMoneyField(editTip, name: "Tip")
+        let total = parseMoneyField(editTotal, name: "Tổng")
+        guard subtotal.ok, tax.ok, tip.ok, total.ok else { return }
+        if let t = total.cents, t < 0, !receipt.isReturn {
+            editError = "Tổng âm chỉ hợp lệ với hoá đơn trả hàng — anh bật \"Hoá đơn trả hàng\" trước."
+            return
+        }
+        var changed: [String] = []
+        let vendor = editVendor.trimmingCharacters(in: .whitespaces)
+        if vendor != receipt.vendor { receipt.vendor = vendor; changed.append("vendor") }
+        if editDate != receipt.date {
+            receipt.date = editDate
+            receipt.retentionUntil = Receipt.retentionDate(forTaxYear: receipt.taxYear)
+            changed.append("date")
+        }
+        if subtotal.cents != receipt.subtotalCents { receipt.subtotalCents = subtotal.cents; changed.append("subtotal") }
+        if tax.cents != receipt.taxTotalCents {
+            // Tổng thuế mới khác Σ dòng thuế đã đọc -> bỏ chi tiết dòng
+            // (cùng luật màn Kiểm Lại: không giữ cơ cấu thuế không còn đúng).
+            for line in receipt.taxLines { modelContext.delete(line) }
+            receipt.taxCents = tax.cents
+            changed.append("tax")
+        }
+        if tip.cents != receipt.tipAmountCents { receipt.tipAmountCents = tip.cents; changed.append("tip") }
+        if total.cents != receipt.totalCents { receipt.totalCents = total.cents; changed.append("total") }
+        var fields = receipt.userEnteredFieldNames
+        for key in changed where !fields.contains(key) { fields.append(key) }
+        receipt.userEnteredFieldNames = fields
+        try? modelContext.save()
+        isEditingFields = false
+        editError = nil
     }
 
     // IMGFIX: hạ cánh file gắn lại vào CHÍNH bản ghi này. imageFileName
@@ -905,8 +1379,15 @@ struct ReceiptDetailView: View {
         if kindChanged {
             receipt.classificationReason = "Anh đổi tay trong chi tiết hoá đơn"
         }
+        if kindChanged || receipt.category != selectedCategory || receipt.scheduleCLine == nil {
+            receipt.scheduleCLine = selectedKind == .business
+                ? Categories.scheduleCLine(forCategory: selectedCategory)
+                : nil
+        }
         receipt.category = selectedCategory
         receipt.businessPurpose = purposeText
+        receipt.mealsAttendees = attendeesText
+        receipt.note = noteText
         try? modelContext.save()
         savedNote = true
     }
@@ -916,6 +1397,8 @@ struct ReceiptDetailView: View {
 
 struct ReviewView: View {
     var draft: ScanDraft
+    /// v0.2: số tờ còn chờ đọc sau tờ này (quét nhiều tờ / nạp nhiều file).
+    var remainingInQueue: Int = 0
     var onDone: () -> Void
 
     @Environment(\.modelContext) private var modelContext
@@ -933,9 +1416,13 @@ struct ReviewView: View {
     @State private var suggestionApplied = false
     @State private var showDuplicateAlert = false
     @State private var duplicateCount = 0
+    @State private var duplicateByKey = true
+    @State private var noteText = ""
+    @State private var showDiscardConfirm = false
 
-    init(draft: ScanDraft, onDone: @escaping () -> Void) {
+    init(draft: ScanDraft, remainingInQueue: Int = 0, onDone: @escaping () -> Void) {
         self.draft = draft
+        self.remainingInQueue = remainingInQueue
         self.onDone = onDone
         let r = draft.result
         _vendorText = State(initialValue: r.vendor ?? "")
@@ -955,13 +1442,21 @@ struct ReviewView: View {
     var body: some View {
         NavigationStack {
             List {
-                if let image = ImageStore.load(fileName: draft.imageFileName) {
+                if remainingInQueue > 0 {
                     Section {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxHeight: 220)
-                            .frame(maxWidth: .infinity)
+                        Label("Còn \(remainingInQueue) tờ chờ kiểm sau tờ này", systemImage: "square.stack.3d.up")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if ImageStore.fileExists(draft.imageFileName) {
+                    Section {
+                        EvidenceImageView(fileName: draft.imageFileName, maxHeight: 220)
+                        if draft.originalFileNames.count > 1 {
+                            Text("\(draft.originalFileNames.count) trang được lưu làm bằng chứng.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
 
@@ -1056,12 +1551,13 @@ struct ReviewView: View {
                     .pickerStyle(.segmented)
                     Picker("Mục", selection: $selectedCategory) {
                         ForEach(categoryOptions, id: \.self) { option in
-                            Text(option).tag(option)
+                            Label(option, systemImage: Categories.icon(for: option)).tag(option)
                         }
                     }
                     if selectedKind == .business {
                         TextField("Mục đích business (mua để làm gì)", text: $purposeText, axis: .vertical)
                     }
+                    TextField("Ghi chú (tuỳ chọn)", text: $noteText, axis: .vertical)
                 }
 
                 if !draft.result.items.isEmpty {
@@ -1083,25 +1579,56 @@ struct ReviewView: View {
                     }
                 }
 
-                Section {
-                    Button { attemptSave() } label: {
-                        Label("Lưu hoá đơn", systemImage: "checkmark.circle.fill")
-                            .frame(maxWidth: .infinity)
+            }
+            // v0.2: nút Lưu LUÔN nằm ở đáy màn (không phải cuộn hết danh
+            // sách món mới thấy), kèm tổng + loại đang chọn để liếc lại.
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 6) {
+                    HStack {
+                        ClassificationBadge(kind: selectedKind)
+                        Spacer()
+                        Text(dollarsTextToCents(totalText).map { formatMoney(cents: $0) } ?? "Chưa có tổng")
+                            .font(.headline)
+                            .monospacedDigit()
                     }
-                    .buttonStyle(.borderedProminent)
+                    Button { attemptSave() } label: {
+                        Label(remainingInQueue > 0 ? "Lưu & sang tờ tiếp" : "Lưu hoá đơn",
+                              systemImage: "checkmark.circle.fill")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.glassProminent)
                     .controlSize(.large)
-                    Button("Huỷ, không lưu") { onDone() }
-                        .frame(maxWidth: .infinity)
                 }
+                .padding(.horizontal)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+                .background(.bar)
             }
             .navigationTitle("Kiểm Lại Hoá Đơn")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Huỷ") { showDiscardConfirm = true }
+                }
+            }
             .onAppear { applySuggestionOnce() }
             .alert("Có vẻ hoá đơn này đã có trong sổ", isPresented: $showDuplicateAlert) {
                 Button("Vẫn lưu thêm") { save(ignoreDuplicate: true) }
                 Button("Huỷ, không lưu", role: .cancel) {}
             } message: {
-                Text("Mã chống trùng của tờ này khớp \(duplicateCount) hoá đơn đã lưu (cùng mã TC#). Anh kiểm tra kẻo tính trùng 2 lần.")
+                if duplicateByKey {
+                    Text("Mã chống trùng của tờ này khớp \(duplicateCount) hoá đơn đã lưu (cùng mã TC#). Anh kiểm tra kẻo tính trùng 2 lần.")
+                } else {
+                    Text("Đã có \(duplicateCount) hoá đơn cùng ngày, cùng tổng tiền\(vendorText.isEmpty ? "" : " ở tiệm này"). Anh kiểm tra kẻo tính trùng 2 lần.")
+                }
+            }
+            .confirmationDialog("Bỏ tờ này, không lưu?", isPresented: $showDiscardConfirm, titleVisibility: .visible) {
+                Button("Bỏ tờ này và ảnh vừa chụp", role: .destructive) { discardDraft() }
+                Button("Quay lại kiểm tiếp", role: .cancel) {}
+            } message: {
+                Text("Ảnh/file vừa nạp của tờ này sẽ bị xoá khỏi máy vì chưa thuộc hoá đơn nào.")
             }
         }
     }
@@ -1129,11 +1656,36 @@ struct ReviewView: View {
     }
 
     private func checkDuplicate() {
-        guard let key = draft.result.dedupeKey else { duplicateCount = 0; return }
         // Lọc trong bộ nhớ thay cho #Predicate so sánh String? — loại bỏ điểm
         // rủi ro biên dịch với macro predicate trên cột optional (đã xử lý khi duyệt).
         let all = (try? modelContext.fetch(FetchDescriptor<Receipt>())) ?? []
-        duplicateCount = all.filter { $0.dedupeKey == key }.count
+        if let key = draft.result.dedupeKey {
+            duplicateByKey = true
+            duplicateCount = all.filter { $0.dedupeKey == key }.count
+            return
+        }
+        // v0.2: tiệm không có mã giao dịch -> trùng khi CÙNG NGÀY + CÙNG
+        // TỔNG (+ cùng tên tiệm nếu đã có). Chỉ cảnh báo, anh quyết.
+        duplicateByKey = false
+        guard let total = dollarsTextToCents(totalText) else { duplicateCount = 0; return }
+        let calendar = Calendar.current
+        let vendor = vendorText.trimmingCharacters(in: .whitespaces)
+        duplicateCount = all.filter { r in
+            r.totalCents == total
+                && calendar.isDate(r.date, inSameDayAs: dateValue)
+                && (vendor.isEmpty || r.vendor.isEmpty || textMatches(r.vendor, vendor) || textMatches(vendor, r.vendor))
+        }.count
+    }
+
+    /// v0.2: huỷ tờ đang kiểm -> xoá các file vừa lưu cho nó (chưa thuộc
+    /// hoá đơn nào; để lại sẽ thành file mồ côi chiếm dung lượng).
+    private func discardDraft() {
+        var names = draft.originalFileNames
+        if !draft.imageFileName.isEmpty && !names.contains(draft.imageFileName) {
+            names.append(draft.imageFileName)
+        }
+        for name in names { ImageStore.delete(fileName: name) }
+        onDone()
     }
 
     private func attemptSave() {
@@ -1158,6 +1710,12 @@ struct ReviewView: View {
         receipt.classificationReason = reasonText
         receipt.category = selectedCategory
         receipt.businessPurpose = purposeText
+        receipt.note = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // v0.2: snapshot mã dòng Schedule C (E3) + hạn giữ 7 năm (F7).
+        receipt.scheduleCLine = selectedKind == .business
+            ? Categories.scheduleCLine(forCategory: selectedCategory)
+            : nil
+        receipt.retentionUntil = Receipt.retentionDate(forTaxYear: Calendar.current.component(.year, from: dateValue))
         receipt.dedupeKey = draft.result.dedupeKey
         receipt.vendorConfidence = draft.result.vendorConfidence
         receipt.dateConfidence = draft.result.dateConfidence
@@ -1217,6 +1775,14 @@ struct ReviewView: View {
             || !draft.result.warnings.isEmpty
             || (selectedKind == .business && purposeText.trimmingCharacters(in: .whitespaces).isEmpty)
         receipt.status = stillNeedsReview ? .needsReview : .reviewed
+        if !stillNeedsReview { receipt.reviewedAt = Date() }
+        // F5: ghi nhận ô anh sửa tay so với số máy đọc.
+        var userFields: [String] = []
+        if receipt.vendor != (draft.result.vendor ?? "") { userFields.append("vendor") }
+        if receipt.subtotalCents != draft.result.subtotalCents { userFields.append("subtotal") }
+        if receipt.totalCents != draft.result.totalCents { userFields.append("total") }
+        if !draft.result.taxes.isEmpty, receipt.taxCents != draft.result.taxTotalCents { userFields.append("tax") }
+        receipt.userEnteredFieldNames = userFields
 
         modelContext.insert(receipt)
         for (index, parsed) in draft.result.items.enumerated() {
