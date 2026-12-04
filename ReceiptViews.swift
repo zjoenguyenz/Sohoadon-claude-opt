@@ -201,7 +201,7 @@ struct ReceiptRowView: View {
                     .font(.body.weight(.semibold))
                     .monospacedDigit()
                     .strikethrough(receipt.excludedFromTotals)
-                    .foregroundStyle(receipt.excludedFromTotals ? .secondary : .primary)
+                    .foregroundStyle(receipt.excludedFromTotals ? Color.secondary : Color.primary)
                 if receipt.excludedFromTotals {
                     Text("không tính")
                         .font(.caption2)
