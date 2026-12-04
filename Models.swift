@@ -2,6 +2,7 @@ import SwiftUI
 import SwiftData
 import UIKit
 import PDFKit
+import ImageIO
 
 // MARK: - Phân loại Cá nhân / Business / Chưa rõ
 
@@ -251,6 +252,9 @@ final class Receipt {
     var retentionUntil: Date? = nil
     /// V8: hoá đơn trả hàng/refund — tổng âm chỉ hợp lệ khi cờ này bật.
     var isReturn: Bool = false
+    /// v0.2: ghi chú tự do của anh (tìm kiếm được, xuất ra CSV). Thuần
+    /// cộng thêm, có mặc định -> di trú nhẹ, bản ghi cũ đọc là "".
+    var note: String = ""
 
     @Relationship(deleteRule: .cascade, inverse: \LineItem.receipt)
     var items: [LineItem] = []
@@ -311,6 +315,35 @@ final class Receipt {
     /// E6: năm thuế hiệu lực (anh sửa tay thắng suy ra từ ngày mua).
     var taxYear: Int {
         taxYearOverride ?? Calendar.current.component(.year, from: date)
+    }
+
+    // MARK: v0.2 — helper lưu trữ / tổng
+
+    /// Mọi file bằng chứng của tờ (ảnh gốc + PDF gốc + ảnh tăng nét).
+    var evidenceFileNames: [String] {
+        var names = allOriginalImageFileNames
+        if let enhanced = enhancedImageFileName, !enhanced.isEmpty, !names.contains(enhanced) {
+            names.append(enhanced)
+        }
+        return names
+    }
+
+    /// Số tiền dùng cho MỌI phép cộng tổng trong app: bản trùng / tờ anh
+    /// đánh dấu "không tính vào tổng" (F6) trả 0 thay vì cộng hai lần.
+    var totalForSums: Int {
+        excludedFromTotals ? 0 : (totalCents ?? 0)
+    }
+
+    /// Mã dòng Schedule C: snapshot đã lưu thắng; chưa có thì gợi ý theo mục.
+    var effectiveScheduleCLine: String? {
+        if let line = scheduleCLine, !line.isEmpty { return line }
+        guard classification == .business else { return nil }
+        return Categories.scheduleCLine(forCategory: category)
+    }
+
+    /// F7: hạn giữ chuẩn = 31/12 của (năm thuế + 7). Chỉ để nhắc, không tự xoá.
+    static func retentionDate(forTaxYear year: Int) -> Date? {
+        Calendar.current.date(from: DateComponents(year: year + 7, month: 12, day: 31))
     }
 }
 
@@ -396,13 +429,20 @@ func suggestClassification(cardLast4: String?, cardBrand: String?, tails: [CardT
 
 // MARK: - Định dạng tiền
 
-/// 21680 -> "$216.80"
-func formatMoney(cents: Int) -> String {
+/// TỐI ƯU (v0.2): NumberFormatter rất tốn để tạo — trước đây mỗi lần
+/// hiện 1 số tiền (mỗi dòng danh sách, mỗi lần vẽ lại) lại tạo mới một cái.
+/// Nay dùng chung một bộ định dạng (khởi tạo lười, an toàn luồng khi đọc).
+private let sharedMoneyFormatter: NumberFormatter = {
     let formatter = NumberFormatter()
     formatter.numberStyle = .currency
     formatter.currencyCode = "USD"
     formatter.locale = Locale(identifier: "en_US")
-    return formatter.string(from: NSNumber(value: Double(cents) / 100.0)) ?? "$0.00"
+    return formatter
+}()
+
+/// 21680 -> "$216.80"
+func formatMoney(cents: Int) -> String {
+    sharedMoneyFormatter.string(from: NSNumber(value: Double(cents) / 100.0)) ?? "$0.00"
 }
 
 func formatMoney(optionalCents cents: Int?) -> String {
@@ -410,24 +450,53 @@ func formatMoney(optionalCents cents: Int?) -> String {
     return formatMoney(cents: cents)
 }
 
-/// "216.80" -> 21680 ; không đọc được -> nil
+/// "216.80" -> 21680 ; "-12.50" -> -1250 ; "216,80" -> 21680 ; "1,216.80" -> 121680
+/// không đọc được -> nil.
+/// SỬA LỖI (v0.2):
+/// (1) Số âm (hoá đơn trả hàng) trước đây tính sai: "-12.50" ra -1150.
+/// (2) Bàn phím số của máy đặt vùng Việt Nam gõ dấu phẩy thập phân
+///     ("216,80"); bản cũ xoá mọi dấu phẩy nên ra 21680 ĐÔ ($21,680.00).
+///     Nay: có phẩy mà không có chấm, và sau dấu phẩy cuối chỉ 1–2 chữ số
+///     -> phẩy là dấu thập phân; còn lại phẩy là dấu ngăn nghìn.
 func dollarsTextToCents(_ text: String) -> Int? {
-    let cleaned = text
+    var cleaned = text
         .replacingOccurrences(of: "$", with: "")
-        .replacingOccurrences(of: ",", with: "")
+        .replacingOccurrences(of: " ", with: "")
         .trimmingCharacters(in: .whitespaces)
     guard !cleaned.isEmpty else { return nil }
-    let parts = cleaned.split(separator: ".", omittingEmptySubsequences: false)
-    if parts.count == 1, let dollars = Int(parts[0]) {
-        return dollars * 100
+    var negative = false
+    if cleaned.hasPrefix("-") || cleaned.hasPrefix("−") {
+        negative = true
+        cleaned = String(cleaned.dropFirst())
+    } else if cleaned.hasPrefix("(") && cleaned.hasSuffix(")") && cleaned.count > 2 {
+        negative = true
+        cleaned = String(cleaned.dropFirst().dropLast())
     }
-    guard parts.count == 2, let dollars = Int(parts[0]) else { return nil }
-    var frac = String(parts[1])
-    if frac.isEmpty { frac = "00" }
-    if frac.count == 1 { frac += "0" }
-    if frac.count > 2 { frac = String(frac.prefix(2)) }
-    guard let cents = Int(frac) else { return nil }
-    return dollars * 100 + cents
+    if cleaned.contains(","), !cleaned.contains("."),
+       let lastComma = cleaned.lastIndex(of: ",") {
+        let after = cleaned[cleaned.index(after: lastComma)...]
+        if (1...2).contains(after.count) {
+            cleaned.replaceSubrange(lastComma...lastComma, with: ".")
+        }
+    }
+    cleaned = cleaned.replacingOccurrences(of: ",", with: "")
+    guard !cleaned.isEmpty, cleaned.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ".") }) else { return nil }
+    let parts = cleaned.split(separator: ".", omittingEmptySubsequences: false)
+    let cents: Int
+    if parts.count == 1, let dollars = Int(parts[0]) {
+        cents = dollars * 100
+    } else {
+        guard parts.count == 2 else { return nil }
+        let dollars = parts[0].isEmpty ? 0 : (Int(parts[0]) ?? -1)
+        guard dollars >= 0 else { return nil }
+        var frac = String(parts[1])
+        if frac.isEmpty { frac = "00" }
+        if frac.count == 1 { frac += "0" }
+        if frac.count > 2 { frac = String(frac.prefix(2)) }
+        guard let fracCents = Int(frac) else { return nil }
+        cents = dollars * 100 + fracCents
+    }
+    return negative ? -cents : cents
 }
 
 /// 21680 -> "216.80" (để nạp vào ô sửa tiền)
@@ -446,21 +515,38 @@ func centsToDollarsText(_ cents: Int?) -> String {
 /// WP3 dùng fileImporter CHỌN FILE (chế độ khác, xem ScanView) — vẫn cần bài kiểm
 /// riêng trên máy anh ở mốc M1 như ghi ở WP3-GATE.md.
 enum ImageStore {
-    static var directory: URL {
+    /// TỐI ƯU (v0.2): đường dẫn thư mục tính một lần (trước đây mỗi lần
+    /// gọi đều hỏi FileManager + kiểm tồn tại). Thư mục được tạo lại ở
+    /// các hàm GHI (ensureDirectory) phòng khi anh lỡ xoá nó trong Files.
+    static let directory: URL = {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = docs.appendingPathComponent("ReceiptImages", isDirectory: true)
-        if !FileManager.default.fileExists(atPath: dir.path) {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }()
+
+    private static func ensureDirectory() {
+        if !FileManager.default.fileExists(atPath: directory.path) {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+    }
+
+    static func url(for fileName: String) -> URL {
+        directory.appendingPathComponent(fileName)
+    }
+
+    /// Kiểm nhanh file còn trên máy (không giải mã ảnh / render PDF).
+    static func fileExists(_ fileName: String) -> Bool {
+        guard !fileName.isEmpty else { return false }
+        return FileManager.default.fileExists(atPath: url(for: fileName).path)
     }
 
     static func saveJPEG(_ image: UIImage, quality: CGFloat = 0.8) -> String? {
         guard let data = image.jpegData(compressionQuality: quality) else { return nil }
+        ensureDirectory()
         let name = UUID().uuidString + ".jpg"
-        let url = directory.appendingPathComponent(name)
         do {
-            try data.write(to: url)
+            try data.write(to: url(for: name), options: .atomic)
             return name
         } catch {
             return nil
@@ -471,10 +557,10 @@ enum ImageStore {
     /// Trả tên file đã lưu (UUID + đuôi) hoặc nil khi ghi lỗi — nơi gọi phải
     /// báo lỗi thật cho anh, không giả vờ đã lưu (luật B-2).
     static func saveFile(data: Data, fileExtension ext: String) -> String? {
+        ensureDirectory()
         let name = UUID().uuidString + "." + ext
-        let url = directory.appendingPathComponent(name)
         do {
-            try data.write(to: url)
+            try data.write(to: url(for: name), options: .atomic)
             return name
         } catch {
             return nil
@@ -483,26 +569,109 @@ enum ImageStore {
 
     static func load(fileName: String) -> UIImage? {
         guard !fileName.isEmpty else { return nil }
-        let url = directory.appendingPathComponent(fileName)
+        let fileURL = url(for: fileName)
         if fileName.lowercased().hasSuffix(".pdf") {
             // WP3 (CODE-AUDIT F1 mục 5): bằng chứng là PDF gốc — byte gốc giữ
             // nguyên trong thư mục, hiển thị bằng render trang 1 (PDFKit).
-            // Mọi điểm gọi cũ (dòng danh sách / Chi Tiết / Kiểm Lại) dùng
-            // chung hàm này nên tự chạy đúng mà không phải rẽ nhánh từng nơi.
-            guard let doc = PDFDocument(url: url), let page = doc.page(at: 0) else { return nil }
+            guard let doc = PDFDocument(url: fileURL), let page = doc.page(at: 0) else { return nil }
             let bounds = page.bounds(for: .cropBox)
             guard bounds.width > 0, bounds.height > 0 else { return nil }
             let targetWidth: CGFloat = 1240
             let size = CGSize(width: targetWidth, height: targetWidth * bounds.height / bounds.width)
             return page.thumbnail(of: size, for: .cropBox)
         }
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = try? Data(contentsOf: fileURL) else { return nil }
         return UIImage(data: data)
+    }
+
+    // MARK: Bộ nhớ đệm ảnh (v0.2)
+    // Trước đây MỖI dòng danh sách đọc + giải mã nguyên ảnh gốc (vài MB,
+    // PDF còn render lại) ở MỖI lần vẽ lại -> cuộn giật, tốn pin, tốn RAM.
+    // Nay: ảnh nhỏ (thumbnail) giải mã bằng ImageIO ở kích thước cần
+    // dùng, chạy nền, giữ trong NSCache (hệ thống tự dọn khi thiếu RAM).
+    // Tên file là UUID không bao giờ ghi đè nên cache không bao giờ cũ.
+
+    private static let thumbnailCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 400
+        return cache
+    }()
+
+    private static let fullImageCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 8
+        return cache
+    }()
+
+    private static func thumbnailKey(_ fileName: String, _ maxPixel: CGFloat) -> NSString {
+        "\(fileName)#\(Int(maxPixel))" as NSString
+    }
+
+    static func cachedThumbnail(fileName: String, maxPixel: CGFloat) -> UIImage? {
+        guard !fileName.isEmpty else { return nil }
+        return thumbnailCache.object(forKey: thumbnailKey(fileName, maxPixel))
+    }
+
+    /// Ảnh nhỏ cạnh dài tối đa `maxPixel` điểm ảnh. Gọi được từ luồng nền.
+    static func thumbnail(fileName: String, maxPixel: CGFloat) -> UIImage? {
+        guard !fileName.isEmpty else { return nil }
+        let key = thumbnailKey(fileName, maxPixel)
+        if let hit = thumbnailCache.object(forKey: key) { return hit }
+        let fileURL = url(for: fileName)
+        var result: UIImage? = nil
+        if fileName.lowercased().hasSuffix(".pdf") {
+            if let doc = PDFDocument(url: fileURL), let page = doc.page(at: 0) {
+                let bounds = page.bounds(for: .cropBox)
+                if bounds.width > 0, bounds.height > 0 {
+                    let scale = maxPixel / max(bounds.width, bounds.height)
+                    let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+                    result = page.thumbnail(of: size, for: .cropBox)
+                }
+            }
+        } else {
+            let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+            if let source = CGImageSourceCreateWithURL(fileURL as CFURL, sourceOptions) {
+                let thumbOptions = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixel
+                ] as CFDictionary
+                if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions) {
+                    result = UIImage(cgImage: cgImage)
+                }
+            }
+        }
+        if let result {
+            thumbnailCache.setObject(result, forKey: key)
+        }
+        return result
+    }
+
+    static func cachedFullImage(fileName: String) -> UIImage? {
+        guard !fileName.isEmpty else { return nil }
+        return fullImageCache.object(forKey: fileName as NSString)
+    }
+
+    /// Ảnh đầy đủ (màn Chi Tiết / phóng to) — có cache vài tấm gần nhất.
+    /// Gọi được từ luồng nền.
+    static func fullImage(fileName: String) -> UIImage? {
+        if let hit = cachedFullImage(fileName: fileName) { return hit }
+        guard let image = load(fileName: fileName) else { return nil }
+        fullImageCache.setObject(image, forKey: fileName as NSString)
+        return image
     }
 
     static func delete(fileName: String) {
         guard !fileName.isEmpty else { return }
-        let url = directory.appendingPathComponent(fileName)
-        try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: url(for: fileName))
+        fullImageCache.removeObject(forKey: fileName as NSString)
+    }
+
+    /// Dung lượng (byte) một file trong kho bằng chứng; 0 nếu không có.
+    static func fileSize(_ fileName: String) -> Int64 {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url(for: fileName).path),
+              let size = attrs[.size] as? NSNumber else { return 0 }
+        return size.int64Value
     }
 }
